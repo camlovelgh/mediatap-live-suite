@@ -1,0 +1,33 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "windows-x64",
+      "displayName": "Windows x64 (VS 2022)",
+      "description": "Configure mediatap-live-suite for Windows x64 using Visual Studio 2022",
+      "generator": "Visual Studio 17 2022",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CONFIGURATION_TYPES": "RelWithDebInfo;Debug;Release",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/.deps;${sourceDir}/.deps/obs-deps-2026-10-23-x64;${sourceDir}/.deps/obs-deps-qt6-2026-10-23-x64"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-x64-relwithdebinfo",
+      "displayName": "Windows x64 RelWithDebInfo",
+      "configurePreset": "windows-x64",
+      "configuration": "RelWithDebInfo"
+    }
+  ]
+}
