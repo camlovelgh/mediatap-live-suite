@@ -154,7 +154,10 @@ bool enumScenesCallback(void *param, obs_source_t *source)
 	}
 	const char *name = obs_source_get_name(source);
 	if (name && name[0] != '\0') {
-		list->append(QString::fromUtf8(name));
+		const QString qName = QString::fromUtf8(name);
+		if (qName != QString::fromUtf8(AiClipMixer::kPublicPlayoutSceneName)) {
+			list->append(qName);
+		}
 	}
 	return true;
 }
@@ -188,6 +191,10 @@ const char *kBadgeReadyStyle =
 	"QLabel { background-color: #2E3440; color: #A0AAB8; font-weight: bold; "
 	"font-size: 10px; padding: 2px 8px; border-radius: 9px; }";
 
+const char *kBadgePreviewStyle =
+	"QLabel { background-color: #00796B; color: #FFFFFF; font-weight: bold; "
+	"font-size: 10px; padding: 2px 8px; border-radius: 9px; }";
+
 const char *kBadgeStandbyStyle =
 	"QLabel { background-color: #E65100; color: #FFFFFF; font-weight: bold; "
 	"font-size: 10px; padding: 2px 8px; border-radius: 9px; }";
@@ -210,6 +217,11 @@ const char *kPrimaryStandbyActiveStyle =
 	"QPushButton { background-color: #E65100; color: #FFFFFF; font-size: 12px; "
 	"font-weight: bold; padding: 9px 8px; border: 1px solid #FF8F00; border-radius: 5px; }"
 	"QPushButton:hover { background-color: #EF6C00; }";
+
+const char *kPrimaryPreviewActiveStyle =
+	"QPushButton { background-color: #00796B; color: #FFFFFF; font-size: 12px; "
+	"font-weight: bold; padding: 9px 8px; border: 1px solid #26A69A; border-radius: 5px; }"
+	"QPushButton:hover { background-color: #00897B; }";
 
 const char *kPrimaryPlayReadyStyle =
 	"QPushButton { background-color: #1E73E8; color: #FFFFFF; font-size: 13px; "
@@ -425,7 +437,7 @@ void LiveSuiteDockWidget::registerHotkeys()
 {
 	m_hkCueStandby = obs_hotkey_register_frontend(
 		"mediatap_cue_standby",
-		"[MediaTap] 첫 프레임 대기 (프로그램)",
+		"[MediaTap] 프리뷰 대기 (첫 프레임 준비)",
 		[](void *userData, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
 			if (!pressed || !userData) return;
 			QPointer<LiveSuiteDockWidget> safe(static_cast<LiveSuiteDockWidget *>(userData));
@@ -631,10 +643,18 @@ void LiveSuiteDockWidget::onFrontendEvent(enum obs_frontend_event event, void *d
 					safeSelf->m_aiClipMixer->onSceneCollectionReset();
 				}
 			} else if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING ||
-				   event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED ||
-				   event == OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED ||
+				   event == OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED) {
+				if (safeSelf->m_aiClipMixer) {
+					safeSelf->m_aiClipMixer->ensurePlayoutSceneReady();
+				}
+				safeSelf->refreshLists();
+			} else if (event == OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED ||
 				   event == OBS_FRONTEND_EVENT_TRANSITION_LIST_CHANGED) {
 				safeSelf->refreshLists();
+			} else if (event == OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED ||
+				   event == OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED ||
+				   event == OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED) {
+				safeSelf->updateTransportState();
 			} else if (event == OBS_FRONTEND_EVENT_TRANSITION_STOPPED &&
 				   safeSelf->m_aiClipMixer) {
 				safeSelf->m_aiClipMixer->onTransitionStopped();
@@ -834,8 +854,10 @@ void LiveSuiteDockWidget::setupUi()
 	auto *primaryBar = new QHBoxLayout();
 	primaryBar->setSpacing(6);
 
-	m_standbyCueButton = new QPushButton(QStringLiteral("첫 프레임 대기"), contentWidget);
-	m_standbyCueButton->setToolTip(QStringLiteral("선택한 영상을 프로그램창에 첫 프레임 정지 상태로 대기"));
+	m_standbyCueButton = new QPushButton(QStringLiteral("프리뷰 대기"), contentWidget);
+	m_standbyCueButton->setToolTip(
+		QStringLiteral("라이브 카메라를 유지한 채 선택한 영상을 프리뷰(PVW) 창에 첫 프레임 정지 상태로 준비합니다\n"
+			       "(이후 스트림덱의 스팅거/Cut/Fade 전환 버튼을 누르면 즉시 자동 재생됩니다)"));
 	m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryBtnBaseStyle));
 
 	m_videoCueButton = new QPushButton(QStringLiteral("▶ 영상 송출"), contentWidget);
@@ -1555,6 +1577,7 @@ void LiveSuiteDockWidget::updateRowVisuals()
 		return;
 	}
 
+	const bool isPreviewStandby = m_aiClipMixer && m_aiClipMixer->isPreviewStandby();
 	const bool isStandby = m_aiClipMixer && m_aiClipMixer->isStandby();
 	const bool isActive = m_aiClipMixer && m_aiClipMixer->isActive();
 
@@ -1597,8 +1620,13 @@ void LiveSuiteDockWidget::updateRowVisuals()
 				idxItem->setText(QStringLiteral("⚠ ") + num);
 				idxItem->setForeground(QBrush(QColor("#FF5252")));
 			} else if (isPlaying) {
-				idxItem->setText((isStandby ? QStringLiteral("|| ") : QStringLiteral("▶ ")) + num);
-				idxItem->setForeground(QBrush(QColor(isStandby ? "#FFA726" : "#42A5F5")));
+				if (isPreviewStandby) {
+					idxItem->setText(QStringLiteral("PVW ") + num);
+					idxItem->setForeground(QBrush(QColor("#26A69A")));
+				} else {
+					idxItem->setText((isStandby ? QStringLiteral("|| ") : QStringLiteral("▶ ")) + num);
+					idxItem->setForeground(QBrush(QColor(isStandby ? "#FFA726" : "#42A5F5")));
+				}
 			} else if (isDone) {
 				idxItem->setText(QStringLiteral("✔ ") + num);
 				idxItem->setForeground(QBrush(QColor("#69F0AE")));
@@ -2317,7 +2345,8 @@ void LiveSuiteDockWidget::onPlayClicked()
 	}
 
 	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st == AiClipMixer::PlayState::STANDBY) {
+	if (st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
+	    st == AiClipMixer::PlayState::STANDBY) {
 		syncConfigFromUi(false);
 		m_aiClipMixer->PlayFromStandby();
 		return;
@@ -2344,7 +2373,9 @@ void LiveSuiteDockWidget::onStandbyCueClicked()
 	}
 
 	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st != AiClipMixer::PlayState::IDLE && st != AiClipMixer::PlayState::STANDBY) {
+	if (st != AiClipMixer::PlayState::IDLE &&
+	    st != AiClipMixer::PlayState::PREVIEW_STANDBY &&
+	    st != AiClipMixer::PlayState::STANDBY) {
 		return;
 	}
 
@@ -2354,9 +2385,19 @@ void LiveSuiteDockWidget::onStandbyCueClicked()
 	}
 
 	syncConfigFromUi(false);
-	if (m_aiClipMixer->CueStandby(
+	if (m_aiClipMixer->CuePreview(
 		    m_rows[row].data.filePath.toUtf8().toStdString(),
 		    m_rows[row].data.gainDb)) {
+		// Sync auto-detected returnScene into combo if it was previously empty
+		if (m_returnSceneCombo &&
+		    !m_aiClipMixer->config().returnScene.isEmpty() &&
+		    m_returnSceneCombo->currentText() != m_aiClipMixer->config().returnScene) {
+			const QSignalBlocker b(m_returnSceneCombo);
+			const int idx = m_returnSceneCombo->findText(m_aiClipMixer->config().returnScene);
+			if (idx >= 0) {
+				m_returnSceneCombo->setCurrentIndex(idx);
+			}
+		}
 		m_playingItemId = m_rows[row].itemId;
 		m_currentClipRepeatIndex = 1;
 		m_currentPlaylistLoopIndex = 1;
@@ -2374,7 +2415,9 @@ void LiveSuiteDockWidget::onPauseResumeClicked()
 	}
 
 	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st == AiClipMixer::PlayState::IDLE || st == AiClipMixer::PlayState::STANDBY) {
+	if (st == AiClipMixer::PlayState::IDLE ||
+	    st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
+	    st == AiClipMixer::PlayState::STANDBY) {
 		onStandbyCueClicked();
 		return;
 	}
@@ -2598,12 +2641,13 @@ void LiveSuiteDockWidget::updateTransportState()
 
 	if (st == AiClipMixer::PlayState::RETURNING) {
 		m_standbyCueButton->setEnabled(false);
-		m_standbyCueButton->setText(QStringLiteral("첫 프레임 대기"));
+		m_standbyCueButton->setText(QStringLiteral("프리뷰 대기"));
 		m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryBtnBaseStyle));
 		m_videoCueButton->setEnabled(false);
 		m_videoCueButton->setText(QStringLiteral("복귀 전환 중..."));
 		m_videoCueButton->setStyleSheet(QString::fromUtf8(kPrimaryBtnBaseStyle));
 		m_returnNowButton->setEnabled(false);
+		m_returnNowButton->setText(QStringLiteral("즉시 복귀"));
 		m_prevButton->setEnabled(false);
 		m_pauseResumeButton->setEnabled(false);
 		m_pauseResumeButton->setText(QStringLiteral("|| 첫 프레임 정지"));
@@ -2612,14 +2656,34 @@ void LiveSuiteDockWidget::updateTransportState()
 		return;
 	}
 
+	if (st == AiClipMixer::PlayState::PREVIEW_STANDBY) {
+		m_standbyCueButton->setEnabled(hasEnabledRows);
+		m_standbyCueButton->setText(QStringLiteral("프리뷰 교체"));
+		m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryPreviewActiveStyle));
+		m_videoCueButton->setEnabled(true);
+		m_videoCueButton->setText(QStringLiteral("▶ 송출 전환"));
+		m_videoCueButton->setToolTip(
+			QStringLiteral("스트림덱의 스팅거/Cut/Fade 전환 버튼을 누르거나 이 버튼을 누르면 즉시 송출·재생됩니다"));
+		m_videoCueButton->setStyleSheet(QString::fromUtf8(kPrimaryPlayStandbyStyle));
+		m_returnNowButton->setEnabled(true);
+		m_returnNowButton->setText(QStringLiteral("대기 해제"));
+		m_prevButton->setEnabled(hasEnabledRows);
+		m_pauseResumeButton->setEnabled(false);
+		m_pauseResumeButton->setText(QStringLiteral("|| 첫 프레임 정지"));
+		m_pauseResumeButton->setStyleSheet(QString::fromUtf8(kSubCtrlBaseStyle));
+		m_nextButton->setEnabled(hasRows);
+		return;
+	}
+
 	if (st == AiClipMixer::PlayState::STANDBY) {
 		m_standbyCueButton->setEnabled(ready);
-		m_standbyCueButton->setText(QStringLiteral("대기 중 (재지정)"));
+		m_standbyCueButton->setText(QStringLiteral("대기 교체"));
 		m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryStandbyActiveStyle));
 		m_videoCueButton->setEnabled(true);
 		m_videoCueButton->setText(QStringLiteral("▶ 재생 시작"));
 		m_videoCueButton->setStyleSheet(QString::fromUtf8(kPrimaryPlayStandbyStyle));
 		m_returnNowButton->setEnabled(true);
+		m_returnNowButton->setText(QStringLiteral("즉시 복귀"));
 		m_prevButton->setEnabled(ready);
 		m_pauseResumeButton->setEnabled(false);
 		m_pauseResumeButton->setText(QStringLiteral("|| 첫 프레임 정지"));
@@ -2631,7 +2695,7 @@ void LiveSuiteDockWidget::updateTransportState()
 	if (m_aiClipMixer->isActive()) {
 		const bool paused = m_aiClipMixer->isPaused();
 		m_standbyCueButton->setEnabled(false);
-		m_standbyCueButton->setText(QStringLiteral("첫 프레임 대기"));
+		m_standbyCueButton->setText(QStringLiteral("프리뷰 대기"));
 		m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryBtnBaseStyle));
 
 		m_videoCueButton->setEnabled(true);
@@ -2645,6 +2709,7 @@ void LiveSuiteDockWidget::updateTransportState()
 			paused ? kPrimaryPlayReadyStyle : kPrimaryPlayOnAirStyle));
 
 		m_returnNowButton->setEnabled(true);
+		m_returnNowButton->setText(QStringLiteral("즉시 복귀"));
 		m_prevButton->setEnabled(true);
 		m_pauseResumeButton->setEnabled(true);
 		m_pauseResumeButton->setText(
@@ -2665,16 +2730,17 @@ void LiveSuiteDockWidget::updateTransportState()
 	}
 
 	// IDLE
-	m_standbyCueButton->setEnabled(ready);
-	m_standbyCueButton->setText(QStringLiteral("첫 프레임 대기"));
+	m_standbyCueButton->setEnabled(hasEnabledRows);
+	m_standbyCueButton->setText(QStringLiteral("프리뷰 대기"));
 	m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryBtnBaseStyle));
 
 	m_videoCueButton->setEnabled(ready);
 	m_videoCueButton->setText(QStringLiteral("▶ 영상 송출"));
-	m_videoCueButton->setToolTip(QStringLiteral("영상 송출 시작 (대기 중 클릭 시 즉시 재생)"));
+	m_videoCueButton->setToolTip(QStringLiteral("영상 송출 시작 (프리뷰 대기 중 클릭 시 전환·재생)"));
 	m_videoCueButton->setStyleSheet(QString::fromUtf8(kPrimaryPlayReadyStyle));
 
 	m_returnNowButton->setEnabled(false);
+	m_returnNowButton->setText(QStringLiteral("즉시 복귀"));
 	m_prevButton->setEnabled(hasRows);
 	m_pauseResumeButton->setEnabled(false);
 	m_pauseResumeButton->setText(QStringLiteral("|| 첫 프레임 정지"));
@@ -2786,12 +2852,24 @@ void LiveSuiteDockWidget::onPlayStateChanged(AiClipMixer::PlayState state)
 		updateRuntimeTotals();
 		break;
 
+	case AiClipMixer::PlayState::PREVIEW_STANDBY:
+		if (m_countdownTimer && !m_countdownTimer->isActive()) {
+			m_countdownTimer->start();
+		}
+		if (m_onAirBadge) {
+			m_onAirBadge->setText(QStringLiteral("● PVW 대기"));
+			m_onAirBadge->setStyleSheet(QString::fromUtf8(kBadgePreviewStyle));
+		}
+		updateRowVisuals();
+		updateNextClipLabel();
+		break;
+
 	case AiClipMixer::PlayState::STANDBY:
 		if (m_countdownTimer && !m_countdownTimer->isActive()) {
 			m_countdownTimer->start();
 		}
 		if (m_onAirBadge) {
-			m_onAirBadge->setText(QStringLiteral("● STANDBY"));
+			m_onAirBadge->setText(QStringLiteral("● PGM 대기"));
 			m_onAirBadge->setStyleSheet(QString::fromUtf8(kBadgeStandbyStyle));
 		}
 		updateRowVisuals();
@@ -2837,8 +2915,11 @@ void LiveSuiteDockWidget::onPauseStateChanged(bool paused)
 	if (m_aiClipMixer && m_aiClipMixer->isActive() &&
 	    m_aiClipMixer->playState() != AiClipMixer::PlayState::RETURNING &&
 	    m_onAirBadge) {
-		if (m_aiClipMixer->playState() == AiClipMixer::PlayState::STANDBY) {
-			m_onAirBadge->setText(QStringLiteral("● STANDBY"));
+		if (m_aiClipMixer->playState() == AiClipMixer::PlayState::PREVIEW_STANDBY) {
+			m_onAirBadge->setText(QStringLiteral("● PVW 대기"));
+			m_onAirBadge->setStyleSheet(QString::fromUtf8(kBadgePreviewStyle));
+		} else if (m_aiClipMixer->playState() == AiClipMixer::PlayState::STANDBY) {
+			m_onAirBadge->setText(QStringLiteral("● PGM 대기"));
 			m_onAirBadge->setStyleSheet(QString::fromUtf8(kBadgeStandbyStyle));
 		} else {
 			m_onAirBadge->setText(paused ? QStringLiteral("● PAUSED") : QStringLiteral("● ON AIR"));

@@ -72,6 +72,7 @@ class AiClipMixer : public QObject {
 public:
 	enum class PlayState {
 		IDLE,
+		PREVIEW_STANDBY,
 		STANDBY,
 		STARTING,
 		PLAYING,
@@ -86,6 +87,7 @@ public:
 	static constexpr const char *kNoneAudioLabel = "[없음]";
 	static constexpr const char *kKeepTransitionLabel = "[현재 전환 유지]";
 	static constexpr const char *kAutoFadeTransitionLabel = "[자동 페이드 400ms]";
+	static constexpr const char *kPublicPlayoutSceneName = "[MediaTap] 영상 플레이어";
 
 	explicit AiClipMixer(QObject *parent = nullptr);
 	~AiClipMixer() override;
@@ -106,10 +108,18 @@ public:
 	bool getActiveDeckProgress(int64_t &outCurrentMs, int64_t &outDurationMs) const;
 	bool getActiveDeckAudioLevel(float &outPeakDb, float &outMagDb, bool &outHasAudio) const;
 	bool isActive() const { return m_playState != PlayState::IDLE; }
-	bool isStandby() const { return m_playState == PlayState::STANDBY; }
+	bool isPreviewStandby() const { return m_playState == PlayState::PREVIEW_STANDBY; }
+	bool isStandby() const
+	{
+		return m_playState == PlayState::STANDBY ||
+		       m_playState == PlayState::PREVIEW_STANDBY;
+	}
 	bool isPaused() const { return m_isPaused; }
 	PlayState playState() const { return m_playState; }
 
+	bool ensurePlayoutSceneReady();
+	bool CuePreview(const std::string &file_path, double gainDb = 0.0);
+	void CancelPreviewStandby();
 	bool CueStandby(const std::string &file_path, double gainDb = 0.0);
 	bool PlayFromStandby();
 	bool PlayClip(const std::string &file_path, double gainDb = 0.0);
@@ -136,6 +146,8 @@ signals:
 private slots:
 	void handleMediaEnded(uint64_t sessionId,
 			      std::shared_ptr<obs_weak_source_t> emittedWeak);
+	void handlePublicSceneActivated();
+	void handlePublicSceneDeactivated();
 	void onFadeTimerTick();
 	void onPlayoutTimerTick();
 
@@ -148,6 +160,8 @@ private:
 	};
 
 	static void onMediaEnded(void *data, calldata_t *cd);
+	static void onPublicSceneActivateSignal(void *data, calldata_t *cd);
+	static void onPublicSceneDeactivateSignal(void *data, calldata_t *cd);
 	static void onVolmeterUpdated(void *param, const float magnitude[MAX_AUDIO_CHANNELS],
 				      const float peak[MAX_AUDIO_CHANNELS],
 				      const float input_peak[MAX_AUDIO_CHANNELS]);
@@ -183,7 +197,14 @@ private:
 	QString resolveReadPresetPath() const;
 	bool writeJsonToFile(const QString &filePath, const QByteArray &jsonBytes) const;
 	bool updateClipSourceSettings(obs_source_t *clip, const std::string &file_path,
-				      QByteArray &outNormalizedUtf8) const;
+				      QByteArray &outNormalizedUtf8,
+				      bool closeWhenInactive = true,
+				      bool restartOnActivate = true) const;
+
+	void connectPublicSceneSignals(obs_source_t *publicSceneSource);
+	void disconnectPublicSceneSignals();
+	bool isPublicPlayoutSceneOnProgram() const;
+	bool startPlaybackFromCuedDeckA();
 
 	void applyTemporaryTransition(const QString &transitionName, int overrideDurationMs);
 	void handleActiveClipEnded();
@@ -207,7 +228,13 @@ private:
 	PeekNextClipCallback m_peekNextClipCallback;
 	CommitNextClipCallback m_commitNextClipCallback;
 
-	// Plugin-owned private A/B playout decks (never added to user Scene Collection)
+	// Public playout scene (visible in OBS Scene List for Studio Mode Preview & Stream Deck)
+	// + internal private fade_transition mixer and A/B playout decks
+	obs_scene_t *m_publicPlayoutScene = nullptr;
+	obs_source_t *m_abMixer = nullptr;
+	obs_sceneitem_t *m_abMixerItem = nullptr;
+	obs_weak_source_t *m_connectedPublicSceneWeak = nullptr;
+
 	obs_scene_t *m_deckScene[2] = {nullptr, nullptr};
 	obs_source_t *m_deckSource[2] = {nullptr, nullptr};
 	obs_sceneitem_t *m_deckItem[2] = {nullptr, nullptr};
