@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QList>
 #include <QObject>
 #include <QString>
 #include <atomic>
@@ -14,13 +15,34 @@ class QTimer;
 
 namespace mediatap {
 
+struct PlaylistItemData {
+	QString title;
+	QString filePath;
+	int64_t durationMs = 0;
+	int repeatCount = 1;
+	QString transition; // empty = default transition
+};
+
+struct PlaylistData {
+	QString name;
+	QList<PlaylistItemData> items;
+};
+
 struct AiClipConfig {
 	QString clipFolder;
 	QString clipTransition = QStringLiteral("[자동 페이드 400ms]");
+	int clipTransitionMs = 400;
 	QString returnScene;
 	QString returnTransition = QStringLiteral("[현재 전환 유지]");
+	int returnTransitionMs = 500;
+	QString endAction = QStringLiteral("return_scene"); // return_scene | preview_scene | hold_last_frame
+	int playlistLoopCount = 1; // 0 = infinite, 1..N = finite
+	QString activePlaylist = QStringLiteral("기본 플레이리스트");
+	QList<PlaylistData> playlists;
 	QString bgmSource = QStringLiteral("[없음]");
 	QString overlaySource = QStringLiteral("[없음]");
+	QString mediaAudioMode = QStringLiteral("pa_and_output");
+	double mediaVolumeDb = 0.0;
 	bool showOverlay = true;
 	bool fullMute = true;
 	double duckDb = -18.0;
@@ -30,6 +52,8 @@ struct AiClipConfig {
 struct QueuedClipInfo {
 	QString itemId;
 	std::string filePath;
+	QString transitionOverride;
+	int transitionDurationMs = -1;
 };
 
 struct ClipTransitionInfo {
@@ -45,6 +69,7 @@ class AiClipMixer : public QObject {
 public:
 	enum class PlayState {
 		IDLE,
+		STANDBY,
 		STARTING,
 		PLAYING,
 		CROSSFADING,
@@ -67,6 +92,7 @@ public:
 
 	const AiClipConfig &config() const { return m_config; }
 	void setConfig(const AiClipConfig &config, bool save = true);
+	void setMediaVolumeDb(double db, bool save = false);
 	void setQueueCallbacks(PeekNextClipCallback peekCb, CommitNextClipCallback commitCb);
 	void setReturnAfterCurrent(bool enabled);
 	bool isReturnAfterCurrent() const { return m_returnAfterCurrent; }
@@ -75,10 +101,18 @@ public:
 	bool isClipTransitionConfigured() const;
 	ClipTransitionInfo inspectClipTransition() const;
 	bool getActiveDeckProgress(int64_t &outCurrentMs, int64_t &outDurationMs) const;
+	bool getActiveDeckAudioLevel(float &outPeakDb, float &outMagDb, bool &outHasAudio) const;
 	bool isActive() const { return m_playState != PlayState::IDLE; }
+	bool isStandby() const { return m_playState == PlayState::STANDBY; }
+	bool isPaused() const { return m_isPaused; }
 	PlayState playState() const { return m_playState; }
 
+	bool CueStandby(const std::string &file_path);
+	bool PlayFromStandby();
 	bool PlayClip(const std::string &file_path);
+	bool JumpToClip(const QueuedClipInfo &clip);
+	void togglePause();
+	void setPaused(bool paused);
 	void triggerCue();
 	void returnImmediately();
 	void emergencyRecover();
@@ -91,6 +125,7 @@ public slots:
 
 signals:
 	void playStateChanged(mediatap::AiClipMixer::PlayState state);
+	void pauseStateChanged(bool paused);
 	void returnedToLive();
 	void returnFailed(const QString &reason);
 
@@ -109,6 +144,9 @@ private:
 	};
 
 	static void onMediaEnded(void *data, calldata_t *cd);
+	static void onVolmeterUpdated(void *param, const float magnitude[MAX_AUDIO_CHANNELS],
+				      const float peak[MAX_AUDIO_CHANNELS],
+				      const float input_peak[MAX_AUDIO_CHANNELS]);
 	static float dbToMul(double db);
 	static double mulToDb(float mul);
 	static bool isNoneLabel(const QString &name);
@@ -128,6 +166,12 @@ private:
 
 	bool ensureInternalDecks();
 	void syncDeckCanvasBounds();
+	void applyMediaAudioRouting();
+	void applyMediaVolume();
+	void resetPauseState();
+	void attachVolmeterToDeck(obs_source_t *deck);
+	void detachVolmeter();
+	void destroyVolmeter();
 	void releaseInternalDecks();
 	void syncOverlayOnDeckScenes();
 	void clearOverlayFromDeckScenes();
@@ -139,13 +183,15 @@ private:
 
 	void applyTemporaryTransition(const QString &transitionName, int overrideDurationMs);
 	void handleActiveClipEnded();
-	void beginReturnToLive(bool forceUnmuteIfIdle);
+	void beginReturnToLive(bool forceUnmuteIfIdle, bool forceReturnScene = false);
 	void completeReturnToLive();
 	void onReturnFallbackTimeout();
+	QString resolveTargetReturnScene(bool forceReturnScene) const;
 	bool isCurrentSceneReturnScene() const;
 
 	void connectMediaEnded(obs_source_t *clipSource);
 	void disconnectMediaEnded();
+	void startControlledAudioFadeOut();
 	void startVolumeFade(const QString &sourceName, float startMul, float targetMul,
 			     int durationMs, FadeMode mode);
 	void restoreAudioImmediate(bool forceUnmuteIfIdle);
@@ -170,6 +216,8 @@ private:
 
 	bool m_shuttingDown = false;
 	bool m_activeIsB = false;
+	bool m_isPaused = false;
+	bool m_standbyHoldPending = false;
 	bool m_returnAfterCurrent = false;
 
 	bool next_preloaded_ = false;
@@ -179,11 +227,17 @@ private:
 	bool m_pendingClipEnd = false;
 	uint64_t m_pendingClipEndSession = 0;
 	int m_returnRetryCount = 0;
+	QString m_activeReturnTargetScene;
 
 	obs_weak_source_t *m_connectedClipWeak = nullptr;
 	obs_weak_source_t *m_savedTransitionWeak = nullptr;
 	int m_savedTransitionDurationMs = -1;
 	bool m_restoreTransitionPending = false;
+
+	obs_volmeter_t *m_volmeter = nullptr;
+	std::atomic<float> m_audioPeakDb{-60.0f};
+	std::atomic<float> m_audioMagDb{-60.0f};
+	std::atomic<bool> m_audioHasSignal{false};
 
 	QTimer *m_fadeTimer = nullptr;
 	QTimer *m_playoutTimer = nullptr;

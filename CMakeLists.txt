@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(mediatap-live-suite VERSION 0.1.0 LANGUAGES CXX)
+project(mediatap-live-suite VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -35,6 +35,9 @@ target_link_libraries(mediatap-live-suite
         OBS::obs-frontend-api
         Qt6::Core
         Qt6::Widgets
+        $<$<BOOL:${WIN32}>:ole32>
+        $<$<BOOL:${WIN32}>:shell32>
+        $<$<BOOL:${WIN32}>:propsys>
 )
 
 target_compile_definitions(mediatap-live-suite

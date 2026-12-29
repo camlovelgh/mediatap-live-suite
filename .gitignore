@@ -3,6 +3,7 @@ build/
 out/
 release/*
 !release/mediatap-live-suite-0.1.0-plugin.zip
+!release/mediatap-live-suite-0.3.0-plugin.zip
 *.user
 *.pdb
 *.log
