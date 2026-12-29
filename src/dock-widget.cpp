@@ -9,6 +9,9 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDoubleSpinBox>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
@@ -24,6 +27,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMetaObject>
+#include <QMimeData>
 #include <QPainter>
 #include <QPointer>
 #include <QProgressBar>
@@ -35,6 +39,7 @@
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QTimer>
+#include <QUrl>
 #include <QUuid>
 #include <QVBoxLayout>
 
@@ -195,36 +200,60 @@ const char *kBadgePausedStyle =
 	"QLabel { background-color: #F57C00; color: #FFFFFF; font-weight: bold; "
 	"font-size: 10px; padding: 2px 8px; border-radius: 9px; }";
 
-const char *kTransportBaseStyle =
-	"QPushButton { background-color: #2C3240; color: #E8ECF2; font-size: 15px; "
-	"font-weight: bold; padding: 7px 6px; border: 1px solid #394152; border-radius: 5px; }"
+const char *kPrimaryBtnBaseStyle =
+	"QPushButton { background-color: #2C3240; color: #E8ECF2; font-size: 12px; "
+	"font-weight: bold; padding: 9px 8px; border: 1px solid #3B4457; border-radius: 5px; }"
 	"QPushButton:hover { background-color: #394152; }"
 	"QPushButton:disabled { background-color: #20242E; color: #5B6374; border-color: #282D38; }";
 
-const char *kTransportPlayReadyStyle =
-	"QPushButton { background-color: #1E73E8; color: #FFFFFF; font-size: 15px; "
-	"font-weight: bold; padding: 7px 6px; border: 1px solid #3B8AF5; border-radius: 5px; }"
+const char *kPrimaryStandbyActiveStyle =
+	"QPushButton { background-color: #E65100; color: #FFFFFF; font-size: 12px; "
+	"font-weight: bold; padding: 9px 8px; border: 1px solid #FF8F00; border-radius: 5px; }"
+	"QPushButton:hover { background-color: #EF6C00; }";
+
+const char *kPrimaryPlayReadyStyle =
+	"QPushButton { background-color: #1E73E8; color: #FFFFFF; font-size: 13px; "
+	"font-weight: bold; padding: 9px 10px; border: 1px solid #3B8AF5; border-radius: 5px; }"
 	"QPushButton:hover { background-color: #2A82F8; }"
 	"QPushButton:disabled { background-color: #20242E; color: #5B6374; border-color: #282D38; }";
 
-const char *kTransportPlayStandbyStyle =
-	"QPushButton { background-color: #2E7D32; color: #FFFFFF; font-size: 15px; "
-	"font-weight: bold; padding: 7px 6px; border: 1px solid #43A047; border-radius: 5px; }"
+const char *kPrimaryPlayStandbyStyle =
+	"QPushButton { background-color: #2E7D32; color: #FFFFFF; font-size: 13px; "
+	"font-weight: bold; padding: 9px 10px; border: 1px solid #43A047; border-radius: 5px; }"
 	"QPushButton:hover { background-color: #388E3C; }";
 
-const char *kTransportPlayOnAirStyle =
-	"QPushButton { background-color: #D32F2F; color: #FFFFFF; font-size: 15px; "
-	"font-weight: bold; padding: 7px 6px; border: 1px solid #EF5350; border-radius: 5px; }"
+const char *kPrimaryPlayOnAirStyle =
+	"QPushButton { background-color: #D32F2F; color: #FFFFFF; font-size: 13px; "
+	"font-weight: bold; padding: 9px 10px; border: 1px solid #EF5350; border-radius: 5px; }"
 	"QPushButton:hover { background-color: #E53935; }";
 
-const char *kTransportPauseActiveStyle =
-	"QPushButton { background-color: #F57C00; color: #FFFFFF; font-size: 15px; "
-	"font-weight: bold; padding: 7px 6px; border: 1px solid #FFA726; border-radius: 5px; }"
+const char *kPrimaryReturnStyle =
+	"QPushButton { background-color: #4A2328; color: #FFCDD2; font-size: 12px; "
+	"font-weight: bold; padding: 9px 8px; border: 1px solid #8E3A42; border-radius: 5px; }"
+	"QPushButton:hover { background-color: #6B2A32; color: #FFFFFF; }"
+	"QPushButton:disabled { background-color: #20242E; color: #5B6374; border-color: #282D38; }";
+
+const char *kSubCtrlBaseStyle =
+	"QPushButton { background-color: #252A36; color: #D6DCE6; font-size: 11px; "
+	"font-weight: bold; padding: 6px 6px; border: 1px solid #343C4E; border-radius: 4px; }"
+	"QPushButton:hover { background-color: #323949; color: #FFFFFF; }"
+	"QPushButton:disabled { background-color: #1D212B; color: #565E6E; border-color: #262B36; }";
+
+const char *kSubCtrlActiveStyle =
+	"QPushButton { background-color: #F57C00; color: #FFFFFF; font-size: 11px; "
+	"font-weight: bold; padding: 6px 6px; border: 1px solid #FFA726; border-radius: 4px; }"
 	"QPushButton:hover { background-color: #FB8C00; }";
 
-const char *kReturnAfterActiveStyle =
-	"QPushButton { background-color: #F57C00; color: #FFFFFF; font-weight: bold; "
-	"padding: 4px 8px; border-radius: 4px; }";
+const char *kSettingsBtnStyle =
+	"QPushButton { background-color: #2C3240; color: #D6DCE6; font-size: 11px; "
+	"font-weight: bold; padding: 4px 10px; border: 1px solid #3B4457; border-radius: 4px; }"
+	"QPushButton:hover { background-color: #394152; color: #FFFFFF; }"
+	"QPushButton:checked { background-color: #1E73E8; color: #FFFFFF; border-color: #3B8AF5; }";
+
+const char *kQuickEmergencyBtnStyle =
+	"QPushButton { background-color: #3A1D22; color: #FFCDD2; font-size: 11px; "
+	"font-weight: bold; padding: 4px 8px; border: 1px solid #8E3A42; border-radius: 4px; }"
+	"QPushButton:hover { background-color: #6B2A32; color: #FFFFFF; }";
 
 const char *kRemainNormalStyle =
 	"QLabel { color: #69F0AE; font-family: 'Consolas', 'Courier New', monospace; "
@@ -271,6 +300,14 @@ int64_t LiveSuiteDockWidget::probeMediaDurationMs(const QString &filePath)
 	Q_UNUSED(filePath);
 	return 0;
 #endif
+}
+
+bool LiveSuiteDockWidget::isSupportedVideoFile(const QString &filePath)
+{
+	const QString ext = QFileInfo(filePath).suffix().toLower();
+	return ext == QStringLiteral("mp4") || ext == QStringLiteral("mov") ||
+	       ext == QStringLiteral("mkv") || ext == QStringLiteral("webm") ||
+	       ext == QStringLiteral("avi");
 }
 
 QString LiveSuiteDockWidget::formatHms(int64_t ms)
@@ -329,10 +366,12 @@ LiveSuiteDockWidget::LiveSuiteDockWidget(QWidget *parent)
 		[this](const QString &itemId) { commitNextClip(itemId); });
 
 	setupUi();
+	setAcceptDrops(true);
 	applyDockStyleSheet();
 	refreshLists();
 	loadPlaylistsFromConfig();
 	updateTransportState();
+	registerHotkeys();
 
 	connect(m_aiClipMixer, &AiClipMixer::playStateChanged,
 		this, &LiveSuiteDockWidget::onPlayStateChanged);
@@ -351,6 +390,7 @@ LiveSuiteDockWidget::LiveSuiteDockWidget(QWidget *parent)
 	});
 
 	obs_frontend_add_event_callback(&LiveSuiteDockWidget::onFrontendEvent, this);
+	obs_frontend_add_save_callback(&LiveSuiteDockWidget::onFrontendSave, this);
 }
 
 LiveSuiteDockWidget::~LiveSuiteDockWidget()
@@ -372,10 +412,201 @@ void LiveSuiteDockWidget::shutdown()
 		m_volumeSaveTimer->stop();
 	}
 
+	obs_frontend_remove_save_callback(&LiveSuiteDockWidget::onFrontendSave, this);
 	obs_frontend_remove_event_callback(&LiveSuiteDockWidget::onFrontendEvent, this);
+	unregisterHotkeys();
 
 	if (m_aiClipMixer) {
 		m_aiClipMixer->shutdown();
+	}
+}
+
+void LiveSuiteDockWidget::registerHotkeys()
+{
+	m_hkCueStandby = obs_hotkey_register_frontend(
+		"mediatap_cue_standby",
+		"[MediaTap] 첫 프레임 대기 (프로그램)",
+		[](void *userData, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (!pressed || !userData) return;
+			QPointer<LiveSuiteDockWidget> safe(static_cast<LiveSuiteDockWidget *>(userData));
+			QMetaObject::invokeMethod(safe.data(), [safe]() {
+				if (safe && !safe->m_shuttingDown) safe->onStandbyCueClicked();
+			}, Qt::QueuedConnection);
+		},
+		this);
+
+	m_hkPlayStart = obs_hotkey_register_frontend(
+		"mediatap_play_start",
+		"[MediaTap] 영상 송출 / 재생 시작",
+		[](void *userData, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (!pressed || !userData) return;
+			QPointer<LiveSuiteDockWidget> safe(static_cast<LiveSuiteDockWidget *>(userData));
+			QMetaObject::invokeMethod(safe.data(), [safe]() {
+				if (safe && !safe->m_shuttingDown) safe->onPlayClicked();
+			}, Qt::QueuedConnection);
+		},
+		this);
+
+	m_hkPauseToggle = obs_hotkey_register_frontend(
+		"mediatap_pause_toggle",
+		"[MediaTap] 첫 프레임 정지 / 다시 재생",
+		[](void *userData, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (!pressed || !userData) return;
+			QPointer<LiveSuiteDockWidget> safe(static_cast<LiveSuiteDockWidget *>(userData));
+			QMetaObject::invokeMethod(safe.data(), [safe]() {
+				if (safe && !safe->m_shuttingDown) safe->onPauseResumeClicked();
+			}, Qt::QueuedConnection);
+		},
+		this);
+
+	m_hkReturnNow = obs_hotkey_register_frontend(
+		"mediatap_return_now",
+		"[MediaTap] 즉시 복귀 (실사 씬 전환)",
+		[](void *userData, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (!pressed || !userData) return;
+			QPointer<LiveSuiteDockWidget> safe(static_cast<LiveSuiteDockWidget *>(userData));
+			QMetaObject::invokeMethod(safe.data(), [safe]() {
+				if (safe && !safe->m_shuttingDown) safe->onStopReturnClicked();
+			}, Qt::QueuedConnection);
+		},
+		this);
+
+	m_hkNextClip = obs_hotkey_register_frontend(
+		"mediatap_next_clip",
+		"[MediaTap] 다음 영상으로 전환",
+		[](void *userData, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (!pressed || !userData) return;
+			QPointer<LiveSuiteDockWidget> safe(static_cast<LiveSuiteDockWidget *>(userData));
+			QMetaObject::invokeMethod(safe.data(), [safe]() {
+				if (safe && !safe->m_shuttingDown) safe->onNextClipClicked();
+			}, Qt::QueuedConnection);
+		},
+		this);
+
+	m_hkEmergency = obs_hotkey_register_frontend(
+		"mediatap_emergency_recover",
+		"[MediaTap] 긴급 복구 / 마이크 즉시 원복",
+		[](void *userData, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
+			if (!pressed || !userData) return;
+			QPointer<LiveSuiteDockWidget> safe(static_cast<LiveSuiteDockWidget *>(userData));
+			QMetaObject::invokeMethod(safe.data(), [safe]() {
+				if (safe && !safe->m_shuttingDown) safe->onEmergencyRecoverClicked();
+			}, Qt::QueuedConnection);
+		},
+		this);
+}
+
+void LiveSuiteDockWidget::unregisterHotkeys()
+{
+	auto unreg = [](obs_hotkey_id &id) {
+		if (id != OBS_INVALID_HOTKEY_ID) {
+			obs_hotkey_unregister(id);
+			id = OBS_INVALID_HOTKEY_ID;
+		}
+	};
+	unreg(m_hkCueStandby);
+	unreg(m_hkPlayStart);
+	unreg(m_hkPauseToggle);
+	unreg(m_hkReturnNow);
+	unreg(m_hkNextClip);
+	unreg(m_hkEmergency);
+}
+
+void LiveSuiteDockWidget::onFrontendSave(obs_data_t *save_data, bool saving, void *private_data)
+{
+	auto *self = static_cast<LiveSuiteDockWidget *>(private_data);
+	if (!self || self->m_shuttingDown || !save_data) {
+		return;
+	}
+
+	struct Entry {
+		const char *key;
+		obs_hotkey_id id;
+	};
+	const Entry entries[] = {
+		{"cue_standby", self->m_hkCueStandby},
+		{"play_start", self->m_hkPlayStart},
+		{"pause_toggle", self->m_hkPauseToggle},
+		{"return_now", self->m_hkReturnNow},
+		{"next_clip", self->m_hkNextClip},
+		{"emergency_recover", self->m_hkEmergency}
+	};
+
+	if (saving) {
+		obs_data_t *hkObj = obs_data_create();
+		for (const Entry &e : entries) {
+			if (e.id != OBS_INVALID_HOTKEY_ID) {
+				obs_data_array_t *arr = obs_hotkey_save(e.id);
+				obs_data_set_array(hkObj, e.key, arr);
+				obs_data_array_release(arr);
+			}
+		}
+		obs_data_set_obj(save_data, "mediatap_live_suite_hotkeys", hkObj);
+		obs_data_release(hkObj);
+	} else {
+		obs_data_t *hkObj = obs_data_get_obj(save_data, "mediatap_live_suite_hotkeys");
+		if (hkObj) {
+			for (const Entry &e : entries) {
+				if (e.id != OBS_INVALID_HOTKEY_ID) {
+					obs_data_array_t *arr = obs_data_get_array(hkObj, e.key);
+					obs_hotkey_load(e.id, arr);
+					obs_data_array_release(arr);
+				}
+			}
+			obs_data_release(hkObj);
+		}
+	}
+}
+
+void LiveSuiteDockWidget::dragEnterEvent(QDragEnterEvent *event)
+{
+	if (!event || !event->mimeData() || !event->mimeData()->hasUrls()) {
+		return;
+	}
+	for (const QUrl &url : event->mimeData()->urls()) {
+		if (!url.isLocalFile()) {
+			continue;
+		}
+		const QFileInfo fi(url.toLocalFile());
+		if (fi.isDir() || (fi.isFile() && isSupportedVideoFile(fi.filePath()))) {
+			event->acceptProposedAction();
+			return;
+		}
+	}
+}
+
+void LiveSuiteDockWidget::dropEvent(QDropEvent *event)
+{
+	if (!event || !event->mimeData() || !event->mimeData()->hasUrls()) {
+		return;
+	}
+
+	QStringList collected;
+	for (const QUrl &url : event->mimeData()->urls()) {
+		if (!url.isLocalFile()) {
+			continue;
+		}
+		const QFileInfo fi(url.toLocalFile());
+		if (fi.isDir()) {
+			QDir dir(fi.filePath());
+			const QStringList filters = {
+				QStringLiteral("*.mp4"), QStringLiteral("*.mov"),
+				QStringLiteral("*.mkv"), QStringLiteral("*.webm"),
+				QStringLiteral("*.avi")
+			};
+			const QFileInfoList files = dir.entryInfoList(
+				filters, QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase);
+			for (const QFileInfo &sub : files) {
+				collected.append(sub.absoluteFilePath());
+			}
+		} else if (fi.isFile() && isSupportedVideoFile(fi.filePath())) {
+			collected.append(fi.absoluteFilePath());
+		}
+	}
+
+	if (!collected.isEmpty()) {
+		appendVideoFiles(collected);
+		event->acceptProposedAction();
 	}
 }
 
@@ -407,6 +638,9 @@ void LiveSuiteDockWidget::onFrontendEvent(enum obs_frontend_event event, void *d
 			} else if (event == OBS_FRONTEND_EVENT_TRANSITION_STOPPED &&
 				   safeSelf->m_aiClipMixer) {
 				safeSelf->m_aiClipMixer->onTransitionStopped();
+			} else if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED &&
+				   safeSelf->m_aiClipMixer) {
+				safeSelf->m_aiClipMixer->onExternalSceneChanged();
 			}
 		},
 		Qt::QueuedConnection);
@@ -480,15 +714,21 @@ void LiveSuiteDockWidget::setupUi()
 	m_playlistCombo = new QComboBox(contentWidget);
 	m_playlistCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
-	m_settingsToggleButton = new QPushButton(QStringLiteral("⚙"), contentWidget);
+	m_quickEmergencyButton = new QPushButton(QStringLiteral("마이크 원복"), contentWidget);
+	m_quickEmergencyButton->setStyleSheet(QString::fromUtf8(kQuickEmergencyBtnStyle));
+	m_quickEmergencyButton->setToolTip(
+		QStringLiteral("비상 시 즉시 마이크 음소거를 해제하고 복귀 씬으로 강제 복귀합니다"));
+
+	m_settingsToggleButton = new QPushButton(QStringLiteral("설정"), contentWidget);
 	m_settingsToggleButton->setCheckable(true);
 	m_settingsToggleButton->setChecked(false);
-	m_settingsToggleButton->setFixedWidth(30);
+	m_settingsToggleButton->setStyleSheet(QString::fromUtf8(kSettingsBtnStyle));
 	m_settingsToggleButton->setToolTip(
 		QString::fromUtf8(mt_text("TooltipSettings", "복귀 씬 / 마이크 / 고급 설정 열기")));
 
 	topBar->addWidget(plLabel);
 	topBar->addWidget(m_playlistCombo, 1);
+	topBar->addWidget(m_quickEmergencyButton);
 	topBar->addWidget(m_settingsToggleButton);
 	mainLayout->addLayout(topBar);
 
@@ -590,36 +830,52 @@ void LiveSuiteDockWidget::setupUi()
 
 	mainLayout->addWidget(monitorCard);
 
-	// 3) 5-Button Broadcast Transport Bar (⏮ ▶ ⏸ ⏹ ⏭)
-	auto *transportLayout = new QHBoxLayout();
-	transportLayout->setSpacing(5);
+	// 3) 2-Row Broadcast Control Bar (Row 1: Primary Playout, Row 2: Live Sub-Controls)
+	auto *primaryBar = new QHBoxLayout();
+	primaryBar->setSpacing(6);
 
-	m_prevButton = new QPushButton(QStringLiteral("⏮"), contentWidget);
-	m_prevButton->setToolTip(QStringLiteral("이전 영상 (대기 시 첫 프레임 대기)"));
-	m_prevButton->setStyleSheet(QString::fromUtf8(kTransportBaseStyle));
+	m_standbyCueButton = new QPushButton(QStringLiteral("첫 프레임 대기"), contentWidget);
+	m_standbyCueButton->setToolTip(QStringLiteral("선택한 영상을 프로그램창에 첫 프레임 정지 상태로 대기"));
+	m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryBtnBaseStyle));
 
-	m_videoCueButton = new QPushButton(QStringLiteral("▶"), contentWidget);
-	m_videoCueButton->setToolTip(QStringLiteral("영상 송출 / 재생 시작"));
-	m_videoCueButton->setStyleSheet(QString::fromUtf8(kTransportPlayReadyStyle));
+	m_videoCueButton = new QPushButton(QStringLiteral("▶ 영상 송출"), contentWidget);
+	m_videoCueButton->setToolTip(QStringLiteral("영상 송출 시작 (대기 중 클릭 시 즉시 재생)"));
+	m_videoCueButton->setStyleSheet(QString::fromUtf8(kPrimaryPlayReadyStyle));
 
-	m_pauseResumeButton = new QPushButton(QStringLiteral("⏸"), contentWidget);
-	m_pauseResumeButton->setToolTip(QStringLiteral("첫 프레임 대기 / 첫 프레임 일시정지"));
-	m_pauseResumeButton->setStyleSheet(QString::fromUtf8(kTransportBaseStyle));
+	m_returnNowButton = new QPushButton(QStringLiteral("즉시 복귀"), contentWidget);
+	m_returnNowButton->setToolTip(QStringLiteral("재생/대기를 중단하고 복귀 씬으로 즉시 전환"));
+	m_returnNowButton->setStyleSheet(QString::fromUtf8(kPrimaryReturnStyle));
 
-	m_returnNowButton = new QPushButton(QStringLiteral("⏹"), contentWidget);
-	m_returnNowButton->setToolTip(QStringLiteral("정지 및 복귀 씬 전환"));
-	m_returnNowButton->setStyleSheet(QString::fromUtf8(kTransportBaseStyle));
+	primaryBar->addWidget(m_standbyCueButton, 2);
+	primaryBar->addWidget(m_videoCueButton, 3);
+	primaryBar->addWidget(m_returnNowButton, 2);
+	mainLayout->addLayout(primaryBar);
 
-	m_nextButton = new QPushButton(QStringLiteral("⏭"), contentWidget);
-	m_nextButton->setToolTip(QStringLiteral("다음 영상으로 전환"));
-	m_nextButton->setStyleSheet(QString::fromUtf8(kTransportBaseStyle));
+	auto *subCtrlBar = new QHBoxLayout();
+	subCtrlBar->setSpacing(5);
 
-	transportLayout->addWidget(m_prevButton, 1);
-	transportLayout->addWidget(m_videoCueButton, 1);
-	transportLayout->addWidget(m_pauseResumeButton, 1);
-	transportLayout->addWidget(m_returnNowButton, 1);
-	transportLayout->addWidget(m_nextButton, 1);
-	mainLayout->addLayout(transportLayout);
+	m_prevButton = new QPushButton(QStringLiteral("|◀ 이전"), contentWidget);
+	m_prevButton->setToolTip(QStringLiteral("이전 영상으로 전환"));
+	m_prevButton->setStyleSheet(QString::fromUtf8(kSubCtrlBaseStyle));
+
+	m_pauseResumeButton = new QPushButton(QStringLiteral("|| 첫 프레임 정지"), contentWidget);
+	m_pauseResumeButton->setToolTip(QStringLiteral("재생 중 첫 프레임(0초)으로 돌아가 일시정지 / 다시 재생"));
+	m_pauseResumeButton->setStyleSheet(QString::fromUtf8(kSubCtrlBaseStyle));
+
+	m_nextButton = new QPushButton(QStringLiteral("다음 ▶|"), contentWidget);
+	m_nextButton->setToolTip(QStringLiteral("다음 영상으로 즉시 전환"));
+	m_nextButton->setStyleSheet(QString::fromUtf8(kSubCtrlBaseStyle));
+
+	m_returnAfterCurrentButton = new QPushButton(QStringLiteral("현재 후 복귀"), contentWidget);
+	m_returnAfterCurrentButton->setCheckable(true);
+	m_returnAfterCurrentButton->setToolTip(QStringLiteral("남은 대기열을 무시하고 현재 영상 종료 후 바로 복귀"));
+	m_returnAfterCurrentButton->setStyleSheet(QString::fromUtf8(kSubCtrlBaseStyle));
+
+	subCtrlBar->addWidget(m_prevButton, 1);
+	subCtrlBar->addWidget(m_pauseResumeButton, 2);
+	subCtrlBar->addWidget(m_nextButton, 1);
+	subCtrlBar->addWidget(m_returnAfterCurrentButton, 2);
+	mainLayout->addLayout(subCtrlBar);
 
 	// 4) Compact Audio Routing & Pre-Play Level Strip
 	auto *audioStrip = new QHBoxLayout();
@@ -627,15 +883,16 @@ void LiveSuiteDockWidget::setupUi()
 
 	m_mediaAudioModeCombo = new QComboBox(contentWidget);
 	m_mediaAudioModeCombo->addItem(
-		QString::fromUtf8(mt_text("AudioModePaAndOutput", "PA + 방송")),
+		QString::fromUtf8(mt_text("AudioModePaAndOutput", "PA + 방송 동시 송출")),
 		QStringLiteral("pa_and_output"));
 	m_mediaAudioModeCombo->addItem(
-		QString::fromUtf8(mt_text("AudioModeOutputOnly", "방송만")),
+		QString::fromUtf8(mt_text("AudioModeOutputOnly", "방송 송출만 (PA 끔)")),
 		QStringLiteral("output_only"));
 	m_mediaAudioModeCombo->addItem(
-		QString::fromUtf8(mt_text("AudioModePaOnly", "PA만")),
+		QString::fromUtf8(mt_text("AudioModePaOnly", "PA 출력만 (방송 음소거)")),
 		QStringLiteral("pa_only"));
-	m_mediaAudioModeCombo->setMaximumWidth(115);
+	m_mediaAudioModeCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+	m_mediaAudioModeCombo->setMinimumWidth(160);
 
 	m_mediaVolumeSlider = new QSlider(Qt::Horizontal, contentWidget);
 	m_mediaVolumeSlider->setRange(-600, 0);
@@ -659,7 +916,7 @@ void LiveSuiteDockWidget::setupUi()
 	// 5) 7-Column Playlist Table
 	m_playlistTable = new QTableWidget(0, kColCount, contentWidget);
 	m_playlistTable->setHorizontalHeaderLabels({
-		QString(),
+		QStringLiteral("선택"),
 		QString::fromUtf8(mt_text("ColIndex", "번호")),
 		QString::fromUtf8(mt_text("ColMedia", "미디어")),
 		QString::fromUtf8(mt_text("ColDuration", "길이")),
@@ -674,7 +931,7 @@ void LiveSuiteDockWidget::setupUi()
 	m_playlistTable->setAlternatingRowColors(true);
 	m_playlistTable->setShowGrid(false);
 	m_playlistTable->setMinimumHeight(140);
-	m_playlistTable->verticalHeader()->setDefaultSectionSize(25);
+	m_playlistTable->verticalHeader()->setDefaultSectionSize(26);
 
 	QHeaderView *hdr = m_playlistTable->horizontalHeader();
 	hdr->setSectionResizeMode(kColStatus, QHeaderView::Fixed);
@@ -684,16 +941,19 @@ void LiveSuiteDockWidget::setupUi()
 	hdr->setSectionResizeMode(kColRepeat, QHeaderView::Fixed);
 	hdr->setSectionResizeMode(kColTransition, QHeaderView::Fixed);
 	hdr->setSectionResizeMode(kColTotal, QHeaderView::Fixed);
-	m_playlistTable->setColumnWidth(kColStatus, 24);
-	m_playlistTable->setColumnWidth(kColIndex, 34);
+	m_playlistTable->setColumnWidth(kColStatus, 36);
+	m_playlistTable->setColumnWidth(kColIndex, 48);
 	m_playlistTable->setColumnWidth(kColDuration, 54);
 	m_playlistTable->setColumnWidth(kColRepeat, 38);
 	m_playlistTable->setColumnWidth(kColTransition, 54);
 	m_playlistTable->setColumnWidth(kColTotal, 56);
+	if (auto *selHdr = m_playlistTable->horizontalHeaderItem(kColStatus)) {
+		selHdr->setToolTip(QStringLiteral("클릭하여 전체 선택 / 전체 해제"));
+	}
 
 	mainLayout->addWidget(m_playlistTable, 1);
 
-	// 6) 6-Button Table Toolbar (+ 추가 | 🗑 삭제 | ↑ | ↓ | 복제 | 편집)
+	// 6) 6-Button Table Toolbar (+ 추가 | 삭제 | ▲ 위로 | ▼ 아래로 | 복제 | 편집)
 	auto *tableBar = new QHBoxLayout();
 	tableBar->setSpacing(4);
 
@@ -704,10 +964,10 @@ void LiveSuiteDockWidget::setupUi()
 	m_addClipButton->setMenu(addMenu);
 
 	m_deleteClipButton = new QPushButton(QStringLiteral("삭제"), contentWidget);
-	m_moveUpButton = new QPushButton(QStringLiteral("↑"), contentWidget);
-	m_moveUpButton->setFixedWidth(30);
-	m_moveDownButton = new QPushButton(QStringLiteral("↓"), contentWidget);
-	m_moveDownButton->setFixedWidth(30);
+	m_moveUpButton = new QPushButton(QStringLiteral("▲ 위로"), contentWidget);
+	m_moveUpButton->setToolTip(QStringLiteral("선택한 항목을 한 칸 위로 이동"));
+	m_moveDownButton = new QPushButton(QStringLiteral("▼ 아래로"), contentWidget);
+	m_moveDownButton->setToolTip(QStringLiteral("선택한 항목을 한 칸 아래로 이동"));
 	m_duplicateClipButton = new QPushButton(QStringLiteral("복제"), contentWidget);
 	m_editClipButton = new QPushButton(QStringLiteral("편집"), contentWidget);
 
@@ -833,6 +1093,11 @@ void LiveSuiteDockWidget::setupUi()
 	m_fullMuteCheckBox = new QCheckBox(QStringLiteral("재생 중 완전 음소거 (호스트 마이크용)"), coreGroup);
 	coreLayout->addWidget(m_fullMuteCheckBox);
 
+	m_paDeviceLabel = new QLabel(coreGroup);
+	m_paDeviceLabel->setWordWrap(true);
+	m_paDeviceLabel->setStyleSheet(QStringLiteral("color: #B0BAC9; font-size: 11px;"));
+	coreLayout->addWidget(m_paDeviceLabel);
+
 	auto *coreBtnRow = new QHBoxLayout();
 	m_refreshButton = new QPushButton(QStringLiteral("OBS 목록 새로고침"), coreGroup);
 	m_emergencyRecoverButton = new QPushButton(QStringLiteral("긴급 복구 / 마이크 원복"), coreGroup);
@@ -847,10 +1112,10 @@ void LiveSuiteDockWidget::setupUi()
 	advLayout->setSpacing(5);
 
 	auto *plMgmtRow = new QHBoxLayout();
-	auto *newPlBtn = new QPushButton(QStringLiteral("+ 새 플레이리스트"), advGroup);
-	auto *delPlBtn = new QPushButton(QStringLiteral("플레이리스트 삭제"), advGroup);
-	plMgmtRow->addWidget(newPlBtn);
-	plMgmtRow->addWidget(delPlBtn);
+	m_newPlaylistBtn = new QPushButton(QStringLiteral("+ 새 플레이리스트"), advGroup);
+	m_delPlaylistBtn = new QPushButton(QStringLiteral("플레이리스트 삭제"), advGroup);
+	plMgmtRow->addWidget(m_newPlaylistBtn);
+	plMgmtRow->addWidget(m_delPlaylistBtn);
 	advLayout->addLayout(plMgmtRow);
 
 	auto *advForm = new QFormLayout();
@@ -860,13 +1125,8 @@ void LiveSuiteDockWidget::setupUi()
 	advForm->addRow(QStringLiteral("영상틀 소스"), m_overlaySourceCombo);
 	advLayout->addLayout(advForm);
 
-	auto *advChkRow = new QHBoxLayout();
 	m_showOverlayCheckBox = new QCheckBox(QStringLiteral("영상틀 표시"), advGroup);
-	m_returnAfterCurrentButton = new QPushButton(QStringLiteral("현재 영상 후 복귀"), advGroup);
-	m_returnAfterCurrentButton->setCheckable(true);
-	advChkRow->addWidget(m_showOverlayCheckBox);
-	advChkRow->addWidget(m_returnAfterCurrentButton);
-	advLayout->addLayout(advChkRow);
+	advLayout->addWidget(m_showOverlayCheckBox);
 
 	m_smartLoupeButton = new QPushButton(QStringLiteral("Smart Loupe ON/OFF"), advGroup);
 	m_smartLoupeButton->setCheckable(true);
@@ -885,12 +1145,18 @@ void LiveSuiteDockWidget::setupUi()
 		if (m_settingsPanel) {
 			m_settingsPanel->setVisible(expanded);
 		}
+		if (expanded) {
+			updateMonitoringDeviceLabel();
+		}
 	});
+	connect(m_quickEmergencyButton, &QPushButton::clicked,
+		this, &LiveSuiteDockWidget::onEmergencyRecoverClicked);
 	connect(m_playlistCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
 		this, &LiveSuiteDockWidget::onPlaylistSelected);
-	connect(newPlBtn, &QPushButton::clicked, this, &LiveSuiteDockWidget::onNewPlaylistClicked);
-	connect(delPlBtn, &QPushButton::clicked, this, &LiveSuiteDockWidget::onDeletePlaylistClicked);
+	connect(m_newPlaylistBtn, &QPushButton::clicked, this, &LiveSuiteDockWidget::onNewPlaylistClicked);
+	connect(m_delPlaylistBtn, &QPushButton::clicked, this, &LiveSuiteDockWidget::onDeletePlaylistClicked);
 
+	connect(m_standbyCueButton, &QPushButton::clicked, this, &LiveSuiteDockWidget::onStandbyCueClicked);
 	connect(m_prevButton, &QPushButton::clicked, this, &LiveSuiteDockWidget::onPrevClipClicked);
 	connect(m_videoCueButton, &QPushButton::clicked, this, &LiveSuiteDockWidget::onPlayClicked);
 	connect(m_pauseResumeButton, &QPushButton::clicked, this, &LiveSuiteDockWidget::onPauseResumeClicked);
@@ -919,8 +1185,12 @@ void LiveSuiteDockWidget::setupUi()
 		}
 	});
 
+	connect(m_playlistTable->horizontalHeader(), &QHeaderView::sectionClicked,
+		this, &LiveSuiteDockWidget::onHeaderSectionClicked);
 	connect(m_playlistTable, &QTableWidget::currentCellChanged,
 		this, [this](int, int, int, int) { updateTransportState(); });
+	connect(m_playlistTable, &QTableWidget::itemChanged,
+		this, &LiveSuiteDockWidget::onTableItemChanged);
 	connect(m_playlistTable, &QTableWidget::cellDoubleClicked,
 		this, &LiveSuiteDockWidget::onTableCellDoubleClicked);
 
@@ -1077,8 +1347,40 @@ void LiveSuiteDockWidget::refreshLists()
 	}
 
 	syncConfigFromUi(false);
+	updateMonitoringDeviceLabel();
 	updateModeHintLabel();
+	updateRowVisuals();
 	updateTransportState();
+}
+
+void LiveSuiteDockWidget::updateMonitoringDeviceLabel()
+{
+	if (!m_paDeviceLabel) {
+		return;
+	}
+	const char *monName = nullptr;
+	const char *monId = nullptr;
+	obs_get_audio_monitoring_device(&monName, &monId);
+	const QString qName = monName ? QString::fromUtf8(monName).trimmed() : QString();
+	const QString qId = monId ? QString::fromUtf8(monId).trimmed() : QString();
+
+	if (qName.isEmpty() || qId.isEmpty() || qId.compare(QStringLiteral("default"), Qt::CaseInsensitive) == 0) {
+		m_paDeviceLabel->setText(
+			QStringLiteral("OBS PA 장치: 기본값 (%1) — 현장 PA 분리 시 OBS [설정 → 오디오 → 고급 → 모니터링 장치]를 지정하세요.")
+				.arg(qName.isEmpty() ? QStringLiteral("기본 장치") : qName));
+		m_paDeviceLabel->setStyleSheet(QStringLiteral("color: #FFB74D; font-size: 11px;"));
+	} else {
+		m_paDeviceLabel->setText(QStringLiteral("OBS PA(모니터링) 장치: %1").arg(qName));
+		m_paDeviceLabel->setStyleSheet(QStringLiteral("color: #81C784; font-size: 11px;"));
+	}
+}
+
+bool LiveSuiteDockWidget::isRowPlayable(int row) const
+{
+	if (row < 0 || row >= m_rows.size()) {
+		return false;
+	}
+	return m_rows[row].data.enabled && QFileInfo::exists(m_rows[row].data.filePath);
 }
 
 void LiveSuiteDockWidget::loadPlaylistsFromConfig()
@@ -1201,6 +1503,8 @@ void LiveSuiteDockWidget::rebuildPlaylistTable()
 		const RuntimeRow &r = m_rows[i];
 
 		auto *stItem = new QTableWidgetItem();
+		stItem->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+		stItem->setCheckState(r.data.enabled ? Qt::Checked : Qt::Unchecked);
 		stItem->setTextAlignment(Qt::AlignCenter);
 
 		auto *idxItem = new QTableWidgetItem(
@@ -1254,22 +1558,53 @@ void LiveSuiteDockWidget::updateRowVisuals()
 	const bool isStandby = m_aiClipMixer && m_aiClipMixer->isStandby();
 	const bool isActive = m_aiClipMixer && m_aiClipMixer->isActive();
 
+	const QSignalBlocker blocker(m_playlistTable);
 	for (int i = 0; i < m_rows.size() && i < m_playlistTable->rowCount(); ++i) {
 		const RuntimeRow &r = m_rows[i];
 		const bool isPlaying = isActive && !m_playingItemId.isEmpty() &&
 				       r.itemId == m_playingItemId;
 		const bool isDone = m_completedItemIds.contains(r.itemId);
+		const bool fileExists = QFileInfo::exists(r.data.filePath);
 
 		QTableWidgetItem *stItem = m_playlistTable->item(i, kColStatus);
 		if (stItem) {
-			if (isPlaying) {
-				stItem->setText(isStandby ? QStringLiteral("⏸") : QStringLiteral("▶"));
-				stItem->setForeground(QBrush(QColor(isStandby ? "#FFA726" : "#42A5F5")));
+			stItem->setCheckState(r.data.enabled ? Qt::Checked : Qt::Unchecked);
+		}
+
+		QTableWidgetItem *titleItem = m_playlistTable->item(i, kColTitle);
+		if (titleItem) {
+			QString disp = r.data.title;
+			if (!fileExists) {
+				disp = QStringLiteral("⚠ [파일 없음] ") + disp;
+			} else if (std::abs(r.data.gainDb) >= 0.05) {
+				disp += QStringLiteral(" (%1%2 dB)")
+						.arg(r.data.gainDb > 0.0 ? QStringLiteral("+") : QString())
+						.arg(r.data.gainDb, 0, 'f', 1);
+			}
+			titleItem->setText(disp);
+		}
+
+		QTableWidgetItem *durItem = m_playlistTable->item(i, kColDuration);
+		if (durItem) {
+			durItem->setText(fileExists ? formatMsShort(r.data.durationMs)
+						    : QStringLiteral("없음"));
+		}
+
+		QTableWidgetItem *idxItem = m_playlistTable->item(i, kColIndex);
+		if (idxItem) {
+			const QString num = QStringLiteral("%1").arg(i + 1, 2, 10, QLatin1Char('0'));
+			if (!fileExists) {
+				idxItem->setText(QStringLiteral("⚠ ") + num);
+				idxItem->setForeground(QBrush(QColor("#FF5252")));
+			} else if (isPlaying) {
+				idxItem->setText((isStandby ? QStringLiteral("|| ") : QStringLiteral("▶ ")) + num);
+				idxItem->setForeground(QBrush(QColor(isStandby ? "#FFA726" : "#42A5F5")));
 			} else if (isDone) {
-				stItem->setText(QStringLiteral("✔"));
-				stItem->setForeground(QBrush(QColor("#69F0AE")));
+				idxItem->setText(QStringLiteral("✔ ") + num);
+				idxItem->setForeground(QBrush(QColor("#69F0AE")));
 			} else {
-				stItem->setText(QString());
+				idxItem->setText(num);
+				idxItem->setForeground(r.data.enabled ? QBrush() : QBrush(QColor("#6B7385")));
 			}
 		}
 
@@ -1286,18 +1621,43 @@ void LiveSuiteDockWidget::updateRowVisuals()
 			} else {
 				cell->setBackground(QBrush());
 			}
+			if (c != kColIndex) {
+				if (!fileExists) {
+					cell->setForeground(QBrush(QColor("#FF5252")));
+				} else {
+					cell->setForeground(r.data.enabled ? QBrush() : QBrush(QColor("#6B7385")));
+				}
+			}
 		}
 	}
 
 	const int activeRow = findRowById(m_playingItemId);
 	if (m_nowPlayingLabel) {
 		if (activeRow >= 0 && activeRow < m_rows.size()) {
+			m_nowPlayingLabel->setStyleSheet(
+				QStringLiteral("color: #FFFFFF; font-size: 13px; font-weight: bold;"));
 			m_nowPlayingLabel->setText(
 				QStringLiteral("%1  %2")
 					.arg(activeRow + 1, 2, 10, QLatin1Char('0'))
 					.arg(m_rows[activeRow].data.title));
 		} else {
-			m_nowPlayingLabel->setText(QStringLiteral("대기 중"));
+			const bool hasReturnScene =
+				m_returnSceneCombo && !m_returnSceneCombo->currentText().isEmpty();
+			if (!hasReturnScene) {
+				m_nowPlayingLabel->setStyleSheet(
+					QStringLiteral("color: #FF8A80; font-size: 12px; font-weight: bold;"));
+				m_nowPlayingLabel->setText(
+					QStringLiteral("⚠ 우측 상단 [설정]에서 복귀 씬을 선택해 주세요"));
+			} else if (targetStartRow() < 0) {
+				m_nowPlayingLabel->setStyleSheet(
+					QStringLiteral("color: #B0BAC9; font-size: 12px; font-weight: bold;"));
+				m_nowPlayingLabel->setText(
+					QStringLiteral("대기 중 (영상을 추가하거나 체크해 주세요)"));
+			} else {
+				m_nowPlayingLabel->setStyleSheet(
+					QStringLiteral("color: #FFFFFF; font-size: 13px; font-weight: bold;"));
+				m_nowPlayingLabel->setText(QStringLiteral("대기 중"));
+			}
 		}
 	}
 	if (m_clipRepeatLabel) {
@@ -1314,8 +1674,12 @@ void LiveSuiteDockWidget::updateRowVisuals()
 void LiveSuiteDockWidget::updateRuntimeTotals(int64_t activeCurrentMs, int64_t activeDurationMs)
 {
 	int64_t onePassMs = 0;
-	for (const RuntimeRow &r : m_rows) {
-		onePassMs += std::max<int64_t>(0, r.data.durationMs) * std::max(1, r.data.repeatCount);
+	for (int i = 0; i < m_rows.size(); ++i) {
+		if (!isRowPlayable(i)) {
+			continue;
+		}
+		onePassMs += std::max<int64_t>(0, m_rows[i].data.durationMs) *
+			     std::max(1, m_rows[i].data.repeatCount);
 	}
 
 	const int loopCount = m_totalLoopCombo ? m_totalLoopCombo->currentData().toInt() : 1;
@@ -1349,6 +1713,9 @@ void LiveSuiteDockWidget::updateRuntimeTotals(int64_t activeCurrentMs, int64_t a
 		remainingMs = curRem + (remRepeats * clipDur);
 
 		for (int i = activeRow + 1; i < m_rows.size(); ++i) {
+			if (!isRowPlayable(i)) {
+				continue;
+			}
 			remainingMs += std::max<int64_t>(0, m_rows[i].data.durationMs) *
 				       std::max(1, m_rows[i].data.repeatCount);
 		}
@@ -1398,15 +1765,21 @@ void LiveSuiteDockWidget::updateNextClipLabel()
 		return;
 	}
 
-	if (activeRow + 1 < m_rows.size()) {
-		m_nextClipLabel->setText(m_rows[activeRow + 1].data.title);
-		return;
+	for (int i = activeRow + 1; i < m_rows.size(); ++i) {
+		if (isRowPlayable(i)) {
+			m_nextClipLabel->setText(m_rows[i].data.title);
+			return;
+		}
 	}
 
 	const int loopCount = m_totalLoopCombo ? m_totalLoopCombo->currentData().toInt() : 1;
 	if (loopCount == 0 || m_currentPlaylistLoopIndex < loopCount) {
-		m_nextClipLabel->setText(m_rows[0].data.title + QStringLiteral(" (반복)"));
-		return;
+		for (int i = 0; i < m_rows.size(); ++i) {
+			if (isRowPlayable(i)) {
+				m_nextClipLabel->setText(m_rows[i].data.title + QStringLiteral(" (반복)"));
+				return;
+			}
+		}
 	}
 
 	m_nextClipLabel->setText(
@@ -1416,7 +1789,7 @@ void LiveSuiteDockWidget::updateNextClipLabel()
 
 void LiveSuiteDockWidget::onPlaylistSelected(int index)
 {
-	if (m_shuttingDown || !m_aiClipMixer || index < 0) {
+	if (m_shuttingDown || !m_aiClipMixer || index < 0 || m_aiClipMixer->isActive()) {
 		return;
 	}
 
@@ -1453,7 +1826,7 @@ void LiveSuiteDockWidget::onPlaylistSelected(int index)
 
 void LiveSuiteDockWidget::onNewPlaylistClicked()
 {
-	if (!m_aiClipMixer || !m_playlistCombo) {
+	if (!m_aiClipMixer || !m_playlistCombo || m_aiClipMixer->isActive()) {
 		return;
 	}
 
@@ -1490,9 +1863,10 @@ void LiveSuiteDockWidget::onNewPlaylistClicked()
 
 void LiveSuiteDockWidget::onDeletePlaylistClicked()
 {
-	if (!m_aiClipMixer || !m_playlistCombo || m_playlistCombo->count() <= 1) {
+	if (!m_aiClipMixer || !m_playlistCombo || m_aiClipMixer->isActive() ||
+	    m_playlistCombo->count() <= 1) {
 		QMessageBox::information(this, QStringLiteral("플레이리스트"),
-					 QStringLiteral("최소 1개의 플레이리스트가 필요합니다."));
+					 QStringLiteral("송출 중이 아니며 최소 2개 이상의 플레이리스트가 있을 때만 삭제할 수 있습니다."));
 		return;
 	}
 
@@ -1513,6 +1887,41 @@ void LiveSuiteDockWidget::onDeletePlaylistClicked()
 	loadPlaylistsFromConfig();
 }
 
+void LiveSuiteDockWidget::appendVideoFiles(const QStringList &filePaths)
+{
+	if (filePaths.isEmpty()) {
+		return;
+	}
+
+	for (const QString &file : filePaths) {
+		const QFileInfo fi(file);
+		if (!fi.exists() || !fi.isFile()) {
+			continue;
+		}
+		RuntimeRow row;
+		row.itemId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+		row.data.title = fi.completeBaseName();
+		row.data.filePath = fi.absoluteFilePath();
+		row.data.durationMs = probeMediaDurationMs(row.data.filePath);
+		row.data.repeatCount = 1;
+		row.data.gainDb = 0.0;
+		row.data.enabled = true;
+		m_rows.append(row);
+	}
+
+	if (m_aiClipMixer) {
+		AiClipConfig cfg = m_aiClipMixer->config();
+		cfg.clipFolder = QFileInfo(filePaths.first()).absolutePath();
+		m_aiClipMixer->setConfig(cfg, false);
+	}
+
+	saveCurrentPlaylistToConfig(true);
+	rebuildPlaylistTable();
+	if (m_playlistTable && m_playlistTable->currentRow() < 0 && !m_rows.isEmpty()) {
+		m_playlistTable->selectRow(0);
+	}
+}
+
 void LiveSuiteDockWidget::onAddFilesClicked()
 {
 	const QString startDir = m_aiClipMixer && !m_aiClipMixer->config().clipFolder.isEmpty()
@@ -1521,31 +1930,8 @@ void LiveSuiteDockWidget::onAddFilesClicked()
 	const QStringList files = QFileDialog::getOpenFileNames(
 		this, QStringLiteral("영상 파일 추가"), startDir,
 		QStringLiteral("Video Files (*.mp4 *.mov *.mkv *.webm *.avi);;All Files (*.*)"));
-	if (files.isEmpty()) {
-		return;
-	}
-
-	for (const QString &file : files) {
-		const QFileInfo fi(file);
-		RuntimeRow row;
-		row.itemId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-		row.data.title = fi.completeBaseName();
-		row.data.filePath = fi.absoluteFilePath();
-		row.data.durationMs = probeMediaDurationMs(row.data.filePath);
-		row.data.repeatCount = 1;
-		m_rows.append(row);
-	}
-
-	if (m_aiClipMixer) {
-		AiClipConfig cfg = m_aiClipMixer->config();
-		cfg.clipFolder = QFileInfo(files.first()).absolutePath();
-		m_aiClipMixer->setConfig(cfg, false);
-	}
-
-	saveCurrentPlaylistToConfig(true);
-	rebuildPlaylistTable();
-	if (m_playlistTable && m_playlistTable->currentRow() < 0 && !m_rows.isEmpty()) {
-		m_playlistTable->selectRow(0);
+	if (!files.isEmpty()) {
+		appendVideoFiles(files);
 	}
 }
 
@@ -1563,32 +1949,18 @@ void LiveSuiteDockWidget::onAddFolderClicked()
 	QDir dir(folder);
 	const QStringList filters = {
 		QStringLiteral("*.mp4"), QStringLiteral("*.mov"),
-		QStringLiteral("*.mkv"), QStringLiteral("*.webm")
+		QStringLiteral("*.mkv"), QStringLiteral("*.webm"),
+		QStringLiteral("*.avi")
 	};
 	const QFileInfoList files = dir.entryInfoList(
 		filters, QDir::Files | QDir::Readable, QDir::Name | QDir::IgnoreCase);
 
+	QStringList paths;
+	paths.reserve(files.size());
 	for (const QFileInfo &fi : files) {
-		RuntimeRow row;
-		row.itemId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-		row.data.title = fi.completeBaseName();
-		row.data.filePath = fi.absoluteFilePath();
-		row.data.durationMs = probeMediaDurationMs(row.data.filePath);
-		row.data.repeatCount = 1;
-		m_rows.append(row);
+		paths.append(fi.absoluteFilePath());
 	}
-
-	if (m_aiClipMixer) {
-		AiClipConfig cfg = m_aiClipMixer->config();
-		cfg.clipFolder = folder;
-		m_aiClipMixer->setConfig(cfg, false);
-	}
-
-	saveCurrentPlaylistToConfig(true);
-	rebuildPlaylistTable();
-	if (m_playlistTable && !m_rows.isEmpty()) {
-		m_playlistTable->selectRow(0);
-	}
+	appendVideoFiles(paths);
 }
 
 void LiveSuiteDockWidget::onDeleteClipClicked()
@@ -1695,9 +2067,17 @@ void LiveSuiteDockWidget::onEditClipClicked()
 		trCombo->setCurrentIndex(trIdx);
 	}
 
+	auto *gainSpin = new QDoubleSpinBox(&dlg);
+	gainSpin->setRange(-24.0, 12.0);
+	gainSpin->setSingleStep(0.5);
+	gainSpin->setDecimals(1);
+	gainSpin->setSuffix(QStringLiteral(" dB"));
+	gainSpin->setValue(m_rows[row].data.gainDb);
+
 	form->addRow(QStringLiteral("표시 이름"), titleEdit);
 	form->addRow(QStringLiteral("반복 횟수"), repeatSpin);
 	form->addRow(QStringLiteral("클립 전환"), trCombo);
+	form->addRow(QStringLiteral("개별 볼륨 보정"), gainSpin);
 
 	auto *buttons = new QDialogButtonBox(
 		QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
@@ -1712,10 +2092,55 @@ void LiveSuiteDockWidget::onEditClipClicked()
 		}
 		m_rows[row].data.repeatCount = repeatSpin->value();
 		m_rows[row].data.transition = trCombo->currentData().toString();
+		m_rows[row].data.gainDb = gainSpin->value();
 		saveCurrentPlaylistToConfig(true);
 		rebuildPlaylistTable();
 		m_playlistTable->selectRow(row);
 	}
+}
+
+void LiveSuiteDockWidget::onHeaderSectionClicked(int logicalIndex)
+{
+	if (logicalIndex != kColStatus || m_rows.isEmpty() || m_shuttingDown) {
+		return;
+	}
+	bool allEnabled = true;
+	for (const RuntimeRow &r : m_rows) {
+		if (!r.data.enabled) {
+			allEnabled = false;
+			break;
+		}
+	}
+	const bool targetState = !allEnabled;
+	for (RuntimeRow &r : m_rows) {
+		r.data.enabled = targetState;
+	}
+	saveCurrentPlaylistToConfig(true);
+	updateRowVisuals();
+	updateNextClipLabel();
+	updateRuntimeTotals();
+	updateTransportState();
+}
+
+void LiveSuiteDockWidget::onTableItemChanged(QTableWidgetItem *item)
+{
+	if (!item || item->column() != kColStatus || m_shuttingDown) {
+		return;
+	}
+	const int row = item->row();
+	if (row < 0 || row >= m_rows.size()) {
+		return;
+	}
+	const bool checked = (item->checkState() == Qt::Checked);
+	if (m_rows[row].data.enabled == checked) {
+		return;
+	}
+	m_rows[row].data.enabled = checked;
+	saveCurrentPlaylistToConfig(true);
+	updateRowVisuals();
+	updateNextClipLabel();
+	updateRuntimeTotals();
+	updateTransportState();
 }
 
 void LiveSuiteDockWidget::onTableCellDoubleClicked(int row, int column)
@@ -1723,11 +2148,14 @@ void LiveSuiteDockWidget::onTableCellDoubleClicked(int row, int column)
 	if (row < 0 || row >= m_rows.size()) {
 		return;
 	}
+	if (column == kColStatus) {
+		return;
+	}
 	if (column == kColRepeat || column == kColTransition) {
 		onEditClipClicked();
 		return;
 	}
-	if (m_aiClipMixer && !m_aiClipMixer->isActive()) {
+	if (m_aiClipMixer && !m_aiClipMixer->isActive() && isRowPlayable(row)) {
 		startPlaybackAtRow(row);
 	}
 }
@@ -1752,11 +2180,16 @@ int LiveSuiteDockWidget::targetStartRow() const
 	}
 	if (m_playlistTable) {
 		const int sel = m_playlistTable->currentRow();
-		if (sel >= 0 && sel < m_rows.size()) {
+		if (isRowPlayable(sel)) {
 			return sel;
 		}
 	}
-	return 0;
+	for (int i = 0; i < m_rows.size(); ++i) {
+		if (isRowPlayable(i)) {
+			return i;
+		}
+	}
+	return -1;
 }
 
 QueuedClipInfo LiveSuiteDockWidget::buildClipInfoForRow(int row) const
@@ -1770,6 +2203,7 @@ QueuedClipInfo LiveSuiteDockWidget::buildClipInfoForRow(int row) const
 	info.transitionOverride = m_rows[row].data.transition;
 	info.transitionDurationMs =
 		m_clipTransitionMsSpin ? m_clipTransitionMsSpin->value() : -1;
+	info.gainDb = m_rows[row].data.gainDb;
 	return info;
 }
 
@@ -1787,20 +2221,27 @@ QueuedClipInfo LiveSuiteDockWidget::peekNextClipForQueue() const
 		return {};
 	}
 
-	// 1) Repeat current clip if repeatCount not yet reached
-	if (m_currentClipRepeatIndex < std::max(1, m_rows[activeRow].data.repeatCount)) {
+	// 1) Repeat current clip if repeatCount not yet reached (and file still exists)
+	if (isRowPlayable(activeRow) &&
+	    m_currentClipRepeatIndex < std::max(1, m_rows[activeRow].data.repeatCount)) {
 		return buildClipInfoForRow(activeRow);
 	}
 
-	// 2) Advance to next row in playlist
-	if (activeRow + 1 < m_rows.size()) {
-		return buildClipInfoForRow(activeRow + 1);
+	// 2) Advance to next playable row in playlist
+	for (int i = activeRow + 1; i < m_rows.size(); ++i) {
+		if (isRowPlayable(i)) {
+			return buildClipInfoForRow(i);
+		}
 	}
 
 	// 3) Loop entire playlist if total loop count allows
 	const int loopCount = m_totalLoopCombo ? m_totalLoopCombo->currentData().toInt() : 1;
 	if (loopCount == 0 || m_currentPlaylistLoopIndex < loopCount) {
-		return buildClipInfoForRow(0);
+		for (int i = 0; i < m_rows.size(); ++i) {
+			if (isRowPlayable(i)) {
+				return buildClipInfoForRow(i);
+			}
+		}
 	}
 
 	return {};
@@ -1816,14 +2257,22 @@ void LiveSuiteDockWidget::commitNextClip(const QString &itemId)
 	}
 
 	if (nextRow == prevRow) {
-		++m_currentClipRepeatIndex;
-	} else {
-		if (prevRow >= 0 && prevRow < m_rows.size()) {
-			m_completedItemIds.insert(m_rows[prevRow].itemId);
+		if (prevRow >= 0 &&
+		    m_currentClipRepeatIndex < std::max(1, m_rows[prevRow].data.repeatCount)) {
+			++m_currentClipRepeatIndex;
+		} else {
+			// Single playable item in playlist wrapped around to next playlist loop
+			++m_currentPlaylistLoopIndex;
+			m_currentClipRepeatIndex = 1;
+			m_completedItemIds.clear();
 		}
-		if (prevRow >= 0 && nextRow == 0 && prevRow == m_rows.size() - 1) {
+	} else {
+		if (prevRow >= 0 && nextRow < prevRow) {
+			// Playlist wrapped from last playable item back to first playable item
 			++m_currentPlaylistLoopIndex;
 			m_completedItemIds.clear();
+		} else if (prevRow >= 0 && prevRow < m_rows.size()) {
+			m_completedItemIds.insert(m_rows[prevRow].itemId);
 		}
 		m_currentClipRepeatIndex = 1;
 		m_playingItemId = itemId;
@@ -1840,15 +2289,17 @@ void LiveSuiteDockWidget::commitNextClip(const QString &itemId)
 
 void LiveSuiteDockWidget::startPlaybackAtRow(int row)
 {
-	if (!m_aiClipMixer || row < 0 || row >= m_rows.size()) {
+	if (!m_aiClipMixer || !isRowPlayable(row)) {
 		return;
 	}
 	syncConfigFromUi(false);
 	const std::string filePath = m_rows[row].data.filePath.toUtf8().toStdString();
-	if (m_aiClipMixer->PlayClip(filePath)) {
+	if (m_aiClipMixer->PlayClip(filePath, m_rows[row].data.gainDb)) {
 		m_completedItemIds.clear();
 		for (int i = 0; i < row; ++i) {
-			m_completedItemIds.insert(m_rows[i].itemId);
+			if (m_rows[i].data.enabled) {
+				m_completedItemIds.insert(m_rows[i].itemId);
+			}
 		}
 		m_playingItemId = m_rows[row].itemId;
 		m_currentClipRepeatIndex = 1;
@@ -1872,10 +2323,10 @@ void LiveSuiteDockWidget::onPlayClicked()
 		return;
 	}
 	if (m_aiClipMixer->isActive()) {
+		// Safety lock: only resume if paused; do NOT abort ON AIR playback on accidental click
+		// (dedicated [즉시 복귀] button handles intentional stop/return)
 		if (m_aiClipMixer->isPaused()) {
 			m_aiClipMixer->setPaused(false);
-		} else {
-			m_aiClipMixer->returnImmediately();
 		}
 		return;
 	}
@@ -1883,6 +2334,36 @@ void LiveSuiteDockWidget::onPlayClicked()
 	const int row = targetStartRow();
 	if (row >= 0) {
 		startPlaybackAtRow(row);
+	}
+}
+
+void LiveSuiteDockWidget::onStandbyCueClicked()
+{
+	if (!m_aiClipMixer) {
+		return;
+	}
+
+	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
+	if (st != AiClipMixer::PlayState::IDLE && st != AiClipMixer::PlayState::STANDBY) {
+		return;
+	}
+
+	const int row = targetStartRow();
+	if (!isRowPlayable(row)) {
+		return;
+	}
+
+	syncConfigFromUi(false);
+	if (m_aiClipMixer->CueStandby(
+		    m_rows[row].data.filePath.toUtf8().toStdString(),
+		    m_rows[row].data.gainDb)) {
+		m_playingItemId = m_rows[row].itemId;
+		m_currentClipRepeatIndex = 1;
+		m_currentPlaylistLoopIndex = 1;
+		updateRowVisuals();
+		updateNextClipLabel();
+		updateRuntimeTotals();
+		updateTransportState();
 	}
 }
 
@@ -1894,20 +2375,7 @@ void LiveSuiteDockWidget::onPauseResumeClicked()
 
 	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
 	if (st == AiClipMixer::PlayState::IDLE || st == AiClipMixer::PlayState::STANDBY) {
-		const int row = targetStartRow();
-		if (row < 0 || row >= m_rows.size()) {
-			return;
-		}
-		syncConfigFromUi(false);
-		if (m_aiClipMixer->CueStandby(m_rows[row].data.filePath.toUtf8().toStdString())) {
-			m_playingItemId = m_rows[row].itemId;
-			m_currentClipRepeatIndex = 1;
-			m_currentPlaylistLoopIndex = 1;
-			updateRowVisuals();
-			updateNextClipLabel();
-			updateRuntimeTotals();
-			updateTransportState();
-		}
+		onStandbyCueClicked();
 		return;
 	}
 
@@ -1927,14 +2395,29 @@ void LiveSuiteDockWidget::onPrevClipClicked()
 		return;
 	}
 
-	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st == AiClipMixer::PlayState::IDLE || st == AiClipMixer::PlayState::STANDBY) {
-		onPauseResumeClicked();
+	if (!m_aiClipMixer->isActive()) {
+		if (m_playlistTable) {
+			const int cur = m_playlistTable->currentRow();
+			const int prevRow = (cur <= 0) ? (m_rows.size() - 1) : (cur - 1);
+			m_playlistTable->selectRow(prevRow);
+		}
 		return;
 	}
 
 	const int activeRow = findRowById(m_playingItemId);
-	const int prevRow = std::max(0, activeRow - 1);
+	int prevRow = -1;
+	for (int i = activeRow - 1; i >= 0; --i) {
+		if (isRowPlayable(i)) {
+			prevRow = i;
+			break;
+		}
+	}
+	if (prevRow < 0) {
+		prevRow = std::max(0, activeRow);
+	}
+	if (!isRowPlayable(prevRow)) {
+		return;
+	}
 	m_currentClipRepeatIndex = 1;
 	m_completedItemIds.remove(m_rows[prevRow].itemId);
 	m_aiClipMixer->JumpToClip(buildClipInfoForRow(prevRow));
@@ -1955,8 +2438,11 @@ void LiveSuiteDockWidget::onNextClipClicked()
 	}
 
 	const int activeRow = findRowById(m_playingItemId);
-	if (activeRow >= 0 && activeRow + 1 < m_rows.size()) {
-		m_aiClipMixer->JumpToClip(buildClipInfoForRow(activeRow + 1));
+	for (int i = activeRow + 1; i < m_rows.size(); ++i) {
+		if (isRowPlayable(i)) {
+			m_aiClipMixer->JumpToClip(buildClipInfoForRow(i));
+			return;
+		}
 	}
 }
 
@@ -1981,8 +2467,8 @@ void LiveSuiteDockWidget::onReturnAfterCurrentToggled(bool checked)
 		m_aiClipMixer->setReturnAfterCurrent(checked);
 	}
 	if (m_returnAfterCurrentButton) {
-		m_returnAfterCurrentButton->setStyleSheet(
-			checked ? QString::fromUtf8(kReturnAfterActiveStyle) : QString());
+		m_returnAfterCurrentButton->setStyleSheet(QString::fromUtf8(
+			checked ? kSubCtrlActiveStyle : kSubCtrlBaseStyle));
 	}
 	updateNextClipLabel();
 }
@@ -2046,6 +2532,7 @@ void LiveSuiteDockWidget::onConfigChanged()
 		m_aiClipMixer->applyOverlayVisibility();
 	}
 	updateModeHintLabel();
+	updateRowVisuals();
 	updateNextClipLabel();
 	updateTransportState();
 }
@@ -2093,11 +2580,16 @@ void LiveSuiteDockWidget::updateTransportState()
 	}
 
 	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
+	const bool isIdle = !m_aiClipMixer->isActive();
 	const bool hasRows = !m_rows.isEmpty();
+	const bool hasEnabledRows = (targetStartRow() >= 0);
 	const bool hasSelection = m_playlistTable && m_playlistTable->currentRow() >= 0;
 	const bool hasReturnScene = m_returnSceneCombo && !m_returnSceneCombo->currentText().isEmpty();
-	const bool ready = hasRows && hasReturnScene;
+	const bool ready = hasEnabledRows && hasReturnScene;
 
+	if (m_playlistCombo) m_playlistCombo->setEnabled(isIdle);
+	if (m_newPlaylistBtn) m_newPlaylistBtn->setEnabled(isIdle);
+	if (m_delPlaylistBtn) m_delPlaylistBtn->setEnabled(isIdle);
 	if (m_deleteClipButton) m_deleteClipButton->setEnabled(hasSelection);
 	if (m_moveUpButton) m_moveUpButton->setEnabled(hasSelection && m_playlistTable->currentRow() > 0);
 	if (m_moveDownButton) m_moveDownButton->setEnabled(hasSelection && m_playlistTable->currentRow() < m_rows.size() - 1);
@@ -2105,49 +2597,88 @@ void LiveSuiteDockWidget::updateTransportState()
 	if (m_editClipButton) m_editClipButton->setEnabled(hasSelection);
 
 	if (st == AiClipMixer::PlayState::RETURNING) {
-		m_prevButton->setEnabled(false);
+		m_standbyCueButton->setEnabled(false);
+		m_standbyCueButton->setText(QStringLiteral("첫 프레임 대기"));
+		m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryBtnBaseStyle));
 		m_videoCueButton->setEnabled(false);
-		m_videoCueButton->setStyleSheet(QString::fromUtf8(kTransportBaseStyle));
-		m_pauseResumeButton->setEnabled(false);
-		m_pauseResumeButton->setStyleSheet(QString::fromUtf8(kTransportBaseStyle));
+		m_videoCueButton->setText(QStringLiteral("복귀 전환 중..."));
+		m_videoCueButton->setStyleSheet(QString::fromUtf8(kPrimaryBtnBaseStyle));
 		m_returnNowButton->setEnabled(false);
+		m_prevButton->setEnabled(false);
+		m_pauseResumeButton->setEnabled(false);
+		m_pauseResumeButton->setText(QStringLiteral("|| 첫 프레임 정지"));
+		m_pauseResumeButton->setStyleSheet(QString::fromUtf8(kSubCtrlBaseStyle));
 		m_nextButton->setEnabled(false);
 		return;
 	}
 
 	if (st == AiClipMixer::PlayState::STANDBY) {
-		m_prevButton->setEnabled(ready);
+		m_standbyCueButton->setEnabled(ready);
+		m_standbyCueButton->setText(QStringLiteral("대기 중 (재지정)"));
+		m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryStandbyActiveStyle));
 		m_videoCueButton->setEnabled(true);
-		m_videoCueButton->setStyleSheet(QString::fromUtf8(kTransportPlayStandbyStyle));
-		m_pauseResumeButton->setEnabled(ready);
-		m_pauseResumeButton->setStyleSheet(QString::fromUtf8(kTransportPauseActiveStyle));
+		m_videoCueButton->setText(QStringLiteral("▶ 재생 시작"));
+		m_videoCueButton->setStyleSheet(QString::fromUtf8(kPrimaryPlayStandbyStyle));
 		m_returnNowButton->setEnabled(true);
+		m_prevButton->setEnabled(ready);
+		m_pauseResumeButton->setEnabled(false);
+		m_pauseResumeButton->setText(QStringLiteral("|| 첫 프레임 정지"));
+		m_pauseResumeButton->setStyleSheet(QString::fromUtf8(kSubCtrlBaseStyle));
 		m_nextButton->setEnabled(hasRows);
 		return;
 	}
 
 	if (m_aiClipMixer->isActive()) {
 		const bool paused = m_aiClipMixer->isPaused();
-		m_prevButton->setEnabled(true);
+		m_standbyCueButton->setEnabled(false);
+		m_standbyCueButton->setText(QStringLiteral("첫 프레임 대기"));
+		m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryBtnBaseStyle));
+
 		m_videoCueButton->setEnabled(true);
+		m_videoCueButton->setText(
+			paused ? QStringLiteral("▶ 다시 재생")
+			       : QStringLiteral("● 송출 중 (ON AIR)"));
+		m_videoCueButton->setToolTip(
+			paused ? QStringLiteral("일시정지된 영상을 다시 재생합니다")
+			       : QStringLiteral("현재 송출 중입니다 (오클릭 중단 방지됨 — 복귀는 우측 [즉시 복귀] 사용)"));
 		m_videoCueButton->setStyleSheet(QString::fromUtf8(
-			paused ? kTransportPlayReadyStyle : kTransportPlayOnAirStyle));
-		m_pauseResumeButton->setEnabled(true);
-		m_pauseResumeButton->setStyleSheet(QString::fromUtf8(
-			paused ? kTransportPauseActiveStyle : kTransportBaseStyle));
+			paused ? kPrimaryPlayReadyStyle : kPrimaryPlayOnAirStyle));
+
 		m_returnNowButton->setEnabled(true);
+		m_prevButton->setEnabled(true);
+		m_pauseResumeButton->setEnabled(true);
+		m_pauseResumeButton->setText(
+			paused ? QStringLiteral("▶ 다시 재생")
+			       : QStringLiteral("|| 첫 프레임 정지"));
+		m_pauseResumeButton->setStyleSheet(QString::fromUtf8(
+			paused ? kSubCtrlActiveStyle : kSubCtrlBaseStyle));
 		const int activeRow = findRowById(m_playingItemId);
-		m_nextButton->setEnabled(activeRow >= 0 && activeRow + 1 < m_rows.size());
+		bool hasNextPlayable = false;
+		for (int i = activeRow + 1; i < m_rows.size(); ++i) {
+			if (isRowPlayable(i)) {
+				hasNextPlayable = true;
+				break;
+			}
+		}
+		m_nextButton->setEnabled(hasNextPlayable);
 		return;
 	}
 
 	// IDLE
-	m_prevButton->setEnabled(ready);
+	m_standbyCueButton->setEnabled(ready);
+	m_standbyCueButton->setText(QStringLiteral("첫 프레임 대기"));
+	m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryBtnBaseStyle));
+
 	m_videoCueButton->setEnabled(ready);
-	m_videoCueButton->setStyleSheet(QString::fromUtf8(kTransportPlayReadyStyle));
-	m_pauseResumeButton->setEnabled(ready);
-	m_pauseResumeButton->setStyleSheet(QString::fromUtf8(kTransportBaseStyle));
+	m_videoCueButton->setText(QStringLiteral("▶ 영상 송출"));
+	m_videoCueButton->setToolTip(QStringLiteral("영상 송출 시작 (대기 중 클릭 시 즉시 재생)"));
+	m_videoCueButton->setStyleSheet(QString::fromUtf8(kPrimaryPlayReadyStyle));
+
 	m_returnNowButton->setEnabled(false);
+	m_prevButton->setEnabled(hasRows);
+	m_pauseResumeButton->setEnabled(false);
+	m_pauseResumeButton->setText(QStringLiteral("|| 첫 프레임 정지"));
+	m_pauseResumeButton->setStyleSheet(QString::fromUtf8(kSubCtrlBaseStyle));
 	m_nextButton->setEnabled(hasRows);
 }
 

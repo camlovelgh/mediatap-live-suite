@@ -3,18 +3,22 @@
 #include <QSet>
 #include <QWidget>
 #include <obs-frontend-api.h>
+#include <obs-hotkey.h>
 #include <string>
 
 #include "modules/ai-clip-mixer.hpp"
 
 class QCheckBox;
 class QComboBox;
+class QDragEnterEvent;
+class QDropEvent;
 class QLabel;
 class QProgressBar;
 class QPushButton;
 class QSlider;
 class QSpinBox;
 class QTableWidget;
+class QTableWidgetItem;
 class QTimer;
 
 namespace mediatap {
@@ -30,11 +34,16 @@ public:
 
 	void shutdown();
 
+protected:
+	void dragEnterEvent(QDragEnterEvent *event) override;
+	void dropEvent(QDropEvent *event) override;
+
 public slots:
 	void refreshLists();
 
 private slots:
 	void onSmartLoupeToggled();
+	void onStandbyCueClicked();
 	void onPlayClicked();
 	void onPauseResumeClicked();
 	void onStopReturnClicked();
@@ -53,6 +62,8 @@ private slots:
 	void onMoveDownClicked();
 	void onDuplicateClipClicked();
 	void onEditClipClicked();
+	void onHeaderSectionClicked(int logicalIndex);
+	void onTableItemChanged(QTableWidgetItem *item);
 	void onTableCellDoubleClicked(int row, int column);
 
 	void onReturnAfterCurrentToggled(bool checked);
@@ -70,11 +81,18 @@ private:
 	};
 
 	static void onFrontendEvent(enum obs_frontend_event event, void *data);
+	static void onFrontendSave(obs_data_t *save_data, bool saving, void *private_data);
 	static int64_t probeMediaDurationMs(const QString &filePath);
+	static bool isSupportedVideoFile(const QString &filePath);
 	static QString formatHms(int64_t ms);
 	static QString formatMsShort(int64_t ms);
 
 	void setupUi();
+	void registerHotkeys();
+	void unregisterHotkeys();
+	void updateMonitoringDeviceLabel();
+	void appendVideoFiles(const QStringList &filePaths);
+	bool isRowPlayable(int row) const;
 	void applyDockStyleSheet();
 	void loadPlaylistsFromConfig();
 	void saveCurrentPlaylistToConfig(bool writeDisk);
@@ -97,6 +115,7 @@ private:
 
 	// Top header
 	QComboBox *m_playlistCombo = nullptr;
+	QPushButton *m_quickEmergencyButton = nullptr;
 	QPushButton *m_settingsToggleButton = nullptr;
 
 	// ON AIR monitor card
@@ -112,11 +131,12 @@ private:
 	AudioMeterBar *m_audioMeterBar = nullptr;
 	QLabel *m_audioPeakLabel = nullptr;
 
-	// 5-button transport bar
-	QPushButton *m_prevButton = nullptr;
+	// 2-row broadcast control bar
+	QPushButton *m_standbyCueButton = nullptr;
 	QPushButton *m_videoCueButton = nullptr;
-	QPushButton *m_pauseResumeButton = nullptr;
 	QPushButton *m_returnNowButton = nullptr;
+	QPushButton *m_prevButton = nullptr;
+	QPushButton *m_pauseResumeButton = nullptr;
 	QPushButton *m_nextButton = nullptr;
 
 	// Pre-play audio strip
@@ -151,6 +171,9 @@ private:
 	QComboBox *m_returnSceneCombo = nullptr;
 	QComboBox *m_bgmSourceCombo = nullptr;
 	QCheckBox *m_fullMuteCheckBox = nullptr;
+	QLabel *m_paDeviceLabel = nullptr;
+	QPushButton *m_newPlaylistBtn = nullptr;
+	QPushButton *m_delPlaylistBtn = nullptr;
 	QComboBox *m_overlaySourceCombo = nullptr;
 	QCheckBox *m_showOverlayCheckBox = nullptr;
 	QPushButton *m_returnAfterCurrentButton = nullptr;
@@ -168,6 +191,12 @@ private:
 	QString m_playingItemId;
 	int m_currentClipRepeatIndex = 1;
 	int m_currentPlaylistLoopIndex = 1;
+	obs_hotkey_id m_hkCueStandby = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id m_hkPlayStart = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id m_hkPauseToggle = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id m_hkReturnNow = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id m_hkNextClip = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id m_hkEmergency = OBS_INVALID_HOTKEY_ID;
 	bool m_smartLoupeActive = false;
 	bool m_shuttingDown = false;
 };

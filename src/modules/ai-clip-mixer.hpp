@@ -21,6 +21,8 @@ struct PlaylistItemData {
 	int64_t durationMs = 0;
 	int repeatCount = 1;
 	QString transition; // empty = default transition
+	double gainDb = 0.0;
+	bool enabled = true;
 };
 
 struct PlaylistData {
@@ -54,6 +56,7 @@ struct QueuedClipInfo {
 	std::string filePath;
 	QString transitionOverride;
 	int transitionDurationMs = -1;
+	double gainDb = 0.0;
 };
 
 struct ClipTransitionInfo {
@@ -107,9 +110,9 @@ public:
 	bool isPaused() const { return m_isPaused; }
 	PlayState playState() const { return m_playState; }
 
-	bool CueStandby(const std::string &file_path);
+	bool CueStandby(const std::string &file_path, double gainDb = 0.0);
 	bool PlayFromStandby();
-	bool PlayClip(const std::string &file_path);
+	bool PlayClip(const std::string &file_path, double gainDb = 0.0);
 	bool JumpToClip(const QueuedClipInfo &clip);
 	void togglePause();
 	void setPaused(bool paused);
@@ -120,6 +123,7 @@ public:
 
 public slots:
 	void onTransitionStopped();
+	void onExternalSceneChanged();
 	void onSceneCollectionReset();
 	void restoreSavedTransition();
 
@@ -208,6 +212,7 @@ private:
 	obs_source_t *m_deckSource[2] = {nullptr, nullptr};
 	obs_sceneitem_t *m_deckItem[2] = {nullptr, nullptr};
 	obs_sceneitem_t *m_overlayItem[2] = {nullptr, nullptr};
+	double m_deckGainDb[2] = {0.0, 0.0};
 	QString m_attachedOverlayName;
 
 	PlayState m_playState = PlayState::IDLE;

@@ -35,7 +35,6 @@ constexpr int kPlayoutTickMs = 50;
 constexpr int kClipDissolveDurationMs = 400;
 constexpr int64_t kHardLockMs = 1500;
 constexpr int64_t kConfirmPlayingMinTimeMs = 200;
-constexpr int64_t kConfirmPlayingMinDurationMs = 1000;
 constexpr int64_t kPreloadMinTimeMs = 1000;
 constexpr int64_t kCrossfadeMinDurationMs = 2000;
 constexpr int64_t kCrossfadeMinTimeMs = 1000;
@@ -339,12 +338,17 @@ void AiClipMixer::applyMediaAudioRouting()
 
 void AiClipMixer::applyMediaVolume()
 {
-	const float volMul =
-		(m_config.mediaVolumeDb <= -60.0) ? 0.0f : dbToMul(m_config.mediaVolumeDb);
 	for (int i = 0; i < 2; ++i) {
-		if (m_deckSource[i]) {
-			obs_source_set_volume(m_deckSource[i], volMul);
+		if (!m_deckSource[i]) {
+			continue;
 		}
+		float volMul = 0.0f;
+		if (m_config.mediaVolumeDb > -60.0) {
+			const double totalDb = std::clamp(
+				m_config.mediaVolumeDb + m_deckGainDb[i], -60.0, 12.0);
+			volMul = dbToMul(totalDb);
+		}
+		obs_source_set_volume(m_deckSource[i], volMul);
 	}
 }
 
@@ -706,6 +710,8 @@ bool AiClipMixer::loadPresets()
 				io.value(QStringLiteral("duration_ms")).toDouble(0.0));
 			item.repeatCount = std::max(1, io.value(QStringLiteral("repeat_count")).toInt(1));
 			item.transition = io.value(QStringLiteral("transition")).toString();
+			item.gainDb = std::clamp(io.value(QStringLiteral("gain_db")).toDouble(0.0), -24.0, 12.0);
+			item.enabled = io.value(QStringLiteral("enabled")).toBool(true);
 			if (!item.filePath.isEmpty()) {
 				pl.items.append(item);
 			}
@@ -803,6 +809,8 @@ bool AiClipMixer::savePresets() const
 			io.insert(QStringLiteral("duration_ms"), static_cast<double>(item.durationMs));
 			io.insert(QStringLiteral("repeat_count"), item.repeatCount);
 			io.insert(QStringLiteral("transition"), item.transition);
+			io.insert(QStringLiteral("gain_db"), item.gainDb);
+			io.insert(QStringLiteral("enabled"), item.enabled);
 			itemsArr.append(io);
 		}
 		plObj.insert(QStringLiteral("items"), itemsArr);
@@ -824,15 +832,15 @@ bool AiClipMixer::savePresets() const
 
 	const QByteArray jsonBytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
 
-	const QString dataPath = QString::fromStdString(get_data_file_path("presets.json"));
-	if (writeJsonToFile(dataPath, jsonBytes)) {
-		mt_info("Saved presets.json to data directory: %s", dataPath.toUtf8().constData());
+	const QString configPath = QString::fromStdString(get_config_file_path("presets.json"));
+	if (writeJsonToFile(configPath, jsonBytes)) {
+		mt_info("Saved presets.json to user config directory: %s", configPath.toUtf8().constData());
 		return true;
 	}
 
-	const QString configPath = QString::fromStdString(get_config_file_path("presets.json"));
-	if (writeJsonToFile(configPath, jsonBytes)) {
-		mt_info("Saved presets.json to user config fallback: %s", configPath.toUtf8().constData());
+	const QString dataPath = QString::fromStdString(get_data_file_path("presets.json"));
+	if (writeJsonToFile(dataPath, jsonBytes)) {
+		mt_info("Saved presets.json to data fallback: %s", dataPath.toUtf8().constData());
 		return true;
 	}
 
@@ -954,6 +962,66 @@ bool AiClipMixer::isCurrentSceneReturnScene() const
 	const bool match = (curName && QString::fromUtf8(curName) == target);
 	obs_source_release(currentScene);
 	return match;
+}
+
+void AiClipMixer::onExternalSceneChanged()
+{
+	if (m_shuttingDown || m_playState == PlayState::IDLE || m_playState == PlayState::RETURNING) {
+		return;
+	}
+
+	obs_source_t *currentScene = obs_frontend_get_current_scene();
+	if (!currentScene) {
+		return;
+	}
+
+	const obs_source_t *deckSceneSrcA = m_deckScene[0] ? obs_scene_get_source(m_deckScene[0]) : nullptr;
+	const obs_source_t *deckSceneSrcB = m_deckScene[1] ? obs_scene_get_source(m_deckScene[1]) : nullptr;
+	const bool onInternalDeck =
+		(currentScene == deckSceneSrcA || currentScene == deckSceneSrcB);
+	const char *curName = obs_source_get_name(currentScene);
+	const QString switchedSceneName = curName ? QString::fromUtf8(curName) : QString();
+	obs_source_release(currentScene);
+
+	if (onInternalDeck) {
+		return;
+	}
+
+	// Operator manually switched Program to another OBS scene -> immediately unlock host mic & exit playout cleanly
+	mt_warn("[Playout] External Program scene switch to '%s' detected during state=%d; auto-restoring audio and stopping decks",
+		switchedSceneName.toUtf8().constData(),
+		static_cast<int>(m_playState));
+
+	play_session_id_.fetch_add(1);
+	if (m_playoutTimer && m_playoutTimer->isActive()) {
+		m_playoutTimer->stop();
+	}
+	if (m_returnFallbackTimer && m_returnFallbackTimer->isActive()) {
+		m_returnFallbackTimer->stop();
+	}
+
+	m_pendingClipEnd = false;
+	m_pendingClipEndSession = 0;
+	next_preloaded_ = false;
+	preloaded_file_path_.clear();
+	preloaded_item_id_.clear();
+	m_returnAfterCurrent = false;
+	m_standbyHoldPending = false;
+	resetPauseState();
+
+	disconnectMediaEnded();
+	detachVolmeter();
+	for (int i = 0; i < 2; ++i) {
+		if (m_deckSource[i]) {
+			obs_source_media_stop(m_deckSource[i]);
+			obs_source_set_muted(m_deckSource[i], false);
+		}
+	}
+
+	restoreAudioImmediate(false);
+	restoreSavedTransition();
+	setPlayState(PlayState::IDLE);
+	emit returnedToLive();
 }
 
 void AiClipMixer::onTransitionStopped()
@@ -1185,7 +1253,7 @@ void AiClipMixer::startControlledAudioFadeOut()
 	}
 }
 
-bool AiClipMixer::CueStandby(const std::string &file_path)
+bool AiClipMixer::CueStandby(const std::string &file_path, double gainDb)
 {
 	if (m_shuttingDown) {
 		return false;
@@ -1226,6 +1294,7 @@ bool AiClipMixer::CueStandby(const std::string &file_path)
 	}
 
 	const bool alreadyStandby = (m_playState == PlayState::STANDBY);
+	m_deckGainDb[0] = std::clamp(gainDb, -24.0, 12.0);
 
 	// Temporarily mute Deck A while decoding the first frame so there is no audio blip
 	obs_source_set_muted(deckA, true);
@@ -1314,7 +1383,7 @@ bool AiClipMixer::PlayFromStandby()
 	return true;
 }
 
-bool AiClipMixer::PlayClip(const std::string &file_path)
+bool AiClipMixer::PlayClip(const std::string &file_path, double gainDb)
 {
 	if (m_shuttingDown) {
 		return false;
@@ -1357,6 +1426,7 @@ bool AiClipMixer::PlayClip(const std::string &file_path)
 		return false;
 	}
 
+	m_deckGainDb[0] = std::clamp(gainDb, -24.0, 12.0);
 	obs_source_set_muted(deckA, false);
 	QByteArray normalizedUtf8;
 	if (!updateClipSourceSettings(deckA, file_path, normalizedUtf8)) {
@@ -1406,18 +1476,21 @@ bool AiClipMixer::JumpToClip(const QueuedClipInfo &clip)
 		return false;
 	}
 	if (m_playState == PlayState::IDLE || m_playState == PlayState::RETURNING) {
-		return PlayClip(clip.filePath);
+		return PlayClip(clip.filePath, clip.gainDb);
 	}
 	if (m_playState == PlayState::STANDBY) {
-		return CueStandby(clip.filePath);
+		return CueStandby(clip.filePath, clip.gainDb);
 	}
 
+	const int sbIdx = standbyDeckIndex();
 	obs_source_t *nextDeck = standbyDeckSource();
 	obs_scene_t *nextScene = standbyDeckScene();
 	if (!nextDeck || !nextScene) {
 		return false;
 	}
 
+	m_deckGainDb[sbIdx] = std::clamp(clip.gainDb, -24.0, 12.0);
+	applyMediaVolume();
 	obs_source_set_muted(nextDeck, false);
 	QByteArray normalizedUtf8;
 	if (!updateClipSourceSettings(nextDeck, clip.filePath, normalizedUtf8)) {
@@ -1531,7 +1604,7 @@ void AiClipMixer::onPlayoutTimerTick()
 	if (m_playState == PlayState::STARTING) {
 		if (mediaState == OBS_MEDIA_STATE_PLAYING &&
 		    currentMs > kConfirmPlayingMinTimeMs &&
-		    durationMs > kConfirmPlayingMinDurationMs) {
+		    durationMs > 0) {
 			mt_info("[Playout] Confirmed PLAYING on Deck %c (cur=%lldms, dur=%lldms)",
 				m_activeIsB ? 'B' : 'A',
 				static_cast<long long>(currentMs),
@@ -1629,13 +1702,17 @@ void AiClipMixer::onPlayoutTimerTick()
 			return;
 		}
 
+		const int sbIdx = standbyDeckIndex();
 		obs_source_t *nextDeck = standbyDeckSource();
 		obs_scene_t *nextScene = standbyDeckScene();
 		if (!nextDeck || !nextScene) {
 			return;
 		}
 
-		// Ensure Standby Deck has the exact latest target file
+		// Ensure Standby Deck has the exact latest target file and per-clip volume gain
+		m_deckGainDb[sbIdx] = std::clamp(nextClip.gainDb, -24.0, 12.0);
+		applyMediaVolume();
+		obs_source_set_muted(nextDeck, false);
 		if (!next_preloaded_ || preloaded_file_path_ != nextClip.filePath) {
 			QByteArray normalizedUtf8;
 			if (!updateClipSourceSettings(nextDeck, nextClip.filePath, normalizedUtf8)) {
@@ -1781,6 +1858,9 @@ void AiClipMixer::handleActiveClipEnded()
 			if (deck) {
 				QByteArray normalizedUtf8;
 				if (updateClipSourceSettings(deck, nextClip.filePath, normalizedUtf8)) {
+					m_deckGainDb[activeDeckIndex()] =
+						std::clamp(nextClip.gainDb, -24.0, 12.0);
+					applyMediaVolume();
 					play_session_id_.fetch_add(1);
 					markSwitchTimestamp();
 					next_preloaded_ = false;
