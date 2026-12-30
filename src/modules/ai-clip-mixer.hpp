@@ -33,13 +33,13 @@ struct PlaylistData {
 struct AiClipConfig {
 	QString clipFolder;
 	QString clipTransition = QStringLiteral("fade"); // "fade" | "cut"
-	int clipTransitionMs = 400;
+	int clipTransitionMs = 300;
 	QString returnScene;
-	QString returnTransition = QStringLiteral("[현재 전환 유지]");
-	int returnTransitionMs = 500;
+	QString returnTransition = QStringLiteral("[자동 페이드]");
+	int returnTransitionMs = 1000;
 	int activateDelayMs = 0; // 0..1500 ms (Stinger transition playback start delay)
-	bool bottomOptionsExpanded = true;
-	QString endAction = QStringLiteral("return_scene"); // return_scene | preview_scene | hold_last_frame
+	bool bottomOptionsExpanded = false;
+	QString endAction = QStringLiteral("hold_last_frame"); // return_scene | preview_scene | hold_last_frame
 	int playlistLoopCount = 1; // 0 = infinite, 1..N = finite
 	QString activePlaylist = QStringLiteral("기본 플레이리스트");
 	QList<PlaylistData> playlists;

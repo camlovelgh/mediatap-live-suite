@@ -8,6 +8,8 @@
 
 #include "modules/ai-clip-mixer.hpp"
 
+class QBoxLayout;
+class QResizeEvent;
 class QCheckBox;
 class QComboBox;
 class QDragEnterEvent;
@@ -36,6 +38,7 @@ public:
 	void shutdown();
 
 protected:
+	void resizeEvent(QResizeEvent *event) override;
 	void dragEnterEvent(QDragEnterEvent *event) override;
 	void dropEvent(QDropEvent *event) override;
 
@@ -91,6 +94,12 @@ private:
 	static QString formatMsShort(int64_t ms);
 
 	void setupUi();
+	void updateDockLayout(int width);
+	obs_source_t *selectedPlayout() const;
+	QBoxLayout *m_workspaceLayout=nullptr, *m_headlineLayout=nullptr;
+	QWidget *m_playlistPane=nullptr, *m_operationsPane=nullptr;
+	QComboBox *m_sceneTargets=nullptr;
+	bool m_compactLayout=false, m_sceneSourceSelected=false;
 	void registerHotkeys();
 	void unregisterHotkeys();
 	void updateMonitoringDeviceLabel();

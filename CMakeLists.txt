@@ -22,6 +22,7 @@ add_library(mediatap-live-suite MODULE
     src/dock-widget.cpp
     src/modules/ai-clip-mixer.hpp
     src/modules/ai-clip-mixer.cpp
+    src/modules/scene-playout.cpp
 )
 
 target_include_directories(mediatap-live-suite
@@ -74,4 +75,14 @@ if(WIN32)
     install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/"
         DESTINATION "data/obs-plugins/${PROJECT_NAME}"
     )
+endif()
+
+option(MEDIATAP_BUILD_SMOKE_TEST "Build the Windows OBS scene playout smoke test" OFF)
+if(WIN32 AND MEDIATAP_BUILD_SMOKE_TEST)
+    add_executable(mediatap-scene-smoke tests/scene-playout-smoke.cpp)
+    target_link_libraries(mediatap-scene-smoke PRIVATE OBS::libobs OBS::obs-frontend-api Qt6::Core)
+    target_compile_definitions(mediatap-scene-smoke PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(mediatap-scene-smoke PRIVATE /utf-8)
+    endif()
 endif()

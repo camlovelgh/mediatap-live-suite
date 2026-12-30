@@ -1,4 +1,7 @@
 #include "dock-widget.hpp"
+#include "modules/scene-playout.hpp"
+#include <memory>
+#include <QResizeEvent>
 #include "plugin-support.hpp"
 
 #include <QAbstractItemView>
@@ -457,15 +460,15 @@ const char *kQuickEmergencyBtnStyle =
 
 const char *kRemainNormalStyle =
 	"QLabel { color: #69F0AE; font-family: 'Consolas', 'Courier New', monospace; "
-	"font-size: 21pt; font-weight: bold; }";
+	"font-size: 16px; font-weight: bold; }";
 
 const char *kRemainWarn5sStyle =
 	"QLabel { color: #FFA726; font-family: 'Consolas', 'Courier New', monospace; "
-	"font-size: 21pt; font-weight: bold; }";
+	"font-size: 16px; font-weight: bold; }";
 
 const char *kRemainWarn3sStyle =
 	"QLabel { color: #FF5252; font-family: 'Consolas', 'Courier New', monospace; "
-	"font-size: 21pt; font-weight: bold; }";
+	"font-size: 16px; font-weight: bold; }";
 
 } // namespace
 
@@ -869,6 +872,12 @@ void LiveSuiteDockWidget::onFrontendEvent(enum obs_frontend_event event, void *d
 void LiveSuiteDockWidget::applyDockStyleSheet()
 {
 	setStyleSheet(QStringLiteral(
+		"QWidget#playoutDock,QWidget#playoutContent,QWidget#playoutToolbar,QScrollArea {background:#10151B;color:#EDF2F7;}"
+		"QPushButton,QComboBox,QSpinBox {background:#222A34;color:#EDF2F7;border:1px solid #3A4654;"
+		"border-radius:4px;padding:4px 6px;font-size:12px;}"
+		"QPushButton:hover,QComboBox:hover {border-color:#559F98;}"
+		"QPushButton:disabled,QComboBox:disabled {color:#828D9C;background:#191F27;}"
+		"QComboBox QAbstractItemView {background:#222A34;color:#EDF2F7;selection-background-color:#206B68;}"
 		"QTableWidget {"
 		"  background-color: #161A22;"
 		"  alternate-background-color: #1B202A;"
@@ -876,7 +885,7 @@ void LiveSuiteDockWidget::applyDockStyleSheet()
 		"  gridline-color: #262C3A;"
 		"  border: 1px solid #2A3140;"
 		"  border-radius: 5px;"
-		"  selection-background-color: #1E62D0;"
+		"  selection-background-color: #206B68;"
 		"  selection-color: #FFFFFF;"
 		"  font-size: 12px;"
 		"}"
@@ -901,9 +910,54 @@ void LiveSuiteDockWidget::applyDockStyleSheet()
 	));
 }
 
+void LiveSuiteDockWidget::resizeEvent(QResizeEvent *event)
+{
+	QWidget::resizeEvent(event);
+	updateDockLayout(event->size().width());
+}
+
+void LiveSuiteDockWidget::updateDockLayout(int width)
+{
+	if (!m_workspaceLayout || !m_playlistTable)
+		return;
+	const bool compact = width < 680;
+	if (m_compactLayout == compact)
+		return;
+	m_compactLayout = compact;
+	m_totalRemainingLabel->setStyleSheet(compact?
+		QStringLiteral("color:#69E8CB;font:bold 17px Consolas;"):
+		QStringLiteral("color:#69E8CB;font:bold 27px Consolas;"));
+	m_totalDurationLabel->setStyleSheet(compact?
+		QStringLiteral("color:#EDF2F7;font:bold 16px Consolas;"):
+		QStringLiteral("color:#EDF2F7;font:bold 19px Consolas;"));
+	m_headlineLayout->setDirection(compact?QBoxLayout::TopToBottom:QBoxLayout::LeftToRight);
+	m_workspaceLayout->removeWidget(m_playlistPane);
+	m_workspaceLayout->removeWidget(m_operationsPane);
+	m_workspaceLayout->setDirection(compact?QBoxLayout::TopToBottom:QBoxLayout::LeftToRight);
+	if(compact){
+		m_operationsPane->setMaximumWidth(QWIDGETSIZE_MAX);
+		m_workspaceLayout->addWidget(m_operationsPane);
+		m_workspaceLayout->addWidget(m_playlistPane,1);
+	}else{
+		m_operationsPane->setMaximumWidth(350);
+		m_workspaceLayout->addWidget(m_playlistPane,3);
+		m_workspaceLayout->addWidget(m_operationsPane,2);
+	}
+	for(const int column:{kColIndex,kColTransition,kColTotal})
+		m_playlistTable->setColumnHidden(column,compact);
+}
+
+obs_source_t *LiveSuiteDockWidget::selectedPlayout() const
+{
+	if(!m_sceneTargets)return nullptr;
+	const auto id=m_sceneTargets->currentData().toString();
+	return id.isEmpty()?nullptr:obs_get_source_by_uuid(id.toUtf8().constData());
+}
+
 void LiveSuiteDockWidget::setupUi()
 {
 	setMinimumSize(280, 220);
+	setObjectName("playoutDock");
 	setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
 
 	auto *outerLayout = new QVBoxLayout(this);
@@ -913,11 +967,12 @@ void LiveSuiteDockWidget::setupUi()
 	auto *scrollArea = new QScrollArea(this);
 	scrollArea->setWidgetResizable(true);
 	scrollArea->setFrameShape(QFrame::NoFrame);
-	scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+	scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 	scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-	outerLayout->addWidget(scrollArea);
+
 
 	auto *contentWidget = new QWidget(scrollArea);
+	contentWidget->setObjectName("playoutContent");
 	scrollArea->setWidget(contentWidget);
 
 	auto *mainLayout = new QVBoxLayout(contentWidget);
@@ -932,7 +987,9 @@ void LiveSuiteDockWidget::setupUi()
 	plLabel->setStyleSheet(QStringLiteral("font-weight: bold; color: #C5CDD9;"));
 
 	m_playlistCombo = new QComboBox(contentWidget);
-	m_playlistCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+	m_playlistCombo->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+	m_playlistCombo->setMinimumContentsLength(4);
+	m_playlistCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
 
 	m_quickEmergencyButton = new QPushButton(QStringLiteral("마이크 원복"), contentWidget);
 	m_quickEmergencyButton->setStyleSheet(QString::fromUtf8(kQuickEmergencyBtnStyle));
@@ -950,7 +1007,11 @@ void LiveSuiteDockWidget::setupUi()
 	topBar->addWidget(m_playlistCombo, 1);
 	topBar->addWidget(m_quickEmergencyButton);
 	topBar->addWidget(m_settingsToggleButton);
-	mainLayout->addLayout(topBar);
+	auto *toolbar=new QWidget(this);
+	toolbar->setObjectName("playoutToolbar");
+	topBar->setContentsMargins(8,6,8,4);
+	toolbar->setLayout(topBar);
+	outerLayout->addWidget(toolbar);
 
 	// 2) ON AIR Monitor Card
 	auto *monitorCard = new QFrame(contentWidget);
@@ -973,6 +1034,7 @@ void LiveSuiteDockWidget::setupUi()
 	m_nowPlayingLabel->setStyleSheet(
 		QStringLiteral("color: #FFFFFF; font-size: 13px; font-weight: bold;"));
 	m_nowPlayingLabel->setWordWrap(false);
+	m_nowPlayingLabel->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
 
 	m_clipRepeatLabel = new QLabel(QString(), monitorCard);
 	m_clipRepeatLabel->setStyleSheet(
@@ -982,23 +1044,23 @@ void LiveSuiteDockWidget::setupUi()
 	monHeader->addWidget(m_onAirBadge);
 	monHeader->addWidget(m_nowPlayingLabel, 1);
 	monHeader->addWidget(m_clipRepeatLabel);
-	monLayout->addLayout(monHeader);
+	auto *headline = new QWidget(monitorCard);
+	m_headlineLayout=new QBoxLayout(QBoxLayout::LeftToRight,headline);
+	m_headlineLayout->setContentsMargins(0,0,0,0);
+	m_headlineLayout->addLayout(monHeader,1);
+	monLayout->addWidget(headline);
 
-	auto *timeRow = new QHBoxLayout();
-	timeRow->setSpacing(8);
 	m_elapsedLabel = new QLabel(QStringLiteral("00:00:00"), monitorCard);
 	m_elapsedLabel->setAlignment(Qt::AlignCenter);
 	m_elapsedLabel->setStyleSheet(QStringLiteral(
 		"QLabel { color: #FFFFFF; font-family: 'Consolas', 'Courier New', monospace; "
-		"font-size: 21pt; font-weight: bold; }"));
+		"font-size: 16px; font-weight: bold; }"));
 
-	m_countdownLabel = new QLabel(QStringLiteral("-00:00:00"), monitorCard);
+	m_countdownLabel = new QLabel(QStringLiteral("00:00:00"), monitorCard);
 	m_countdownLabel->setAlignment(Qt::AlignCenter);
 	m_countdownLabel->setStyleSheet(QString::fromUtf8(kRemainNormalStyle));
 
-	timeRow->addWidget(m_elapsedLabel, 1);
-	timeRow->addWidget(m_countdownLabel, 1);
-	monLayout->addLayout(timeRow);
+	m_elapsedLabel->hide();
 
 	auto *progRow = new QHBoxLayout();
 	progRow->setSpacing(8);
@@ -1009,6 +1071,15 @@ void LiveSuiteDockWidget::setupUi()
 	seekBar->setFixedHeight(10);
 	seekBar->setToolTip(QStringLiteral("클릭하거나 드래그하여 재생 위치를 탐색(Seek)합니다"));
 	seekBar->setSeekCallback([this](double ratio) {
+		if(m_sceneSourceSelected&&m_sceneTargets){
+			std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(
+				obs_get_source_by_uuid(m_sceneTargets->currentData().toString().toUtf8().constData()),obs_source_release);
+			if(source){
+				const auto duration=obs_source_media_get_duration(source.get());
+				if(duration>0)obs_source_media_set_time(source.get(),int64_t(ratio*duration));
+			}
+			return;
+		}
 		if (m_shuttingDown || !m_aiClipMixer || !m_aiClipMixer->isActive()) {
 			return;
 		}
@@ -1044,7 +1115,7 @@ void LiveSuiteDockWidget::setupUi()
 	m_nextClipLabel->setStyleSheet(QStringLiteral("color: #D6DCE6; font-size: 11px;"));
 	nextRow->addWidget(nextTitle);
 	nextRow->addWidget(m_nextClipLabel, 1);
-	monLayout->addLayout(nextRow);
+
 
 	// Compact auto-showing audio meter inside monitor card
 	m_audioMeterContainer = new QWidget(monitorCard);
@@ -1062,10 +1133,24 @@ void LiveSuiteDockWidget::setupUi()
 	meterLayout->addWidget(meterTitle);
 	meterLayout->addWidget(m_audioMeterBar, 1);
 	meterLayout->addWidget(m_audioPeakLabel);
-	m_audioMeterContainer->setVisible(false);
-	monLayout->addWidget(m_audioMeterContainer);
 
-	mainLayout->addWidget(monitorCard);
+
+	outerLayout->addWidget(monitorCard);
+	outerLayout->addWidget(scrollArea,1);
+	auto *workspace=new QWidget(contentWidget);
+	m_workspaceLayout=new QBoxLayout(QBoxLayout::LeftToRight,workspace);
+	m_workspaceLayout->setContentsMargins(0,0,0,0);
+	m_workspaceLayout->setSpacing(10);
+	mainLayout->addWidget(workspace,1);
+	m_playlistPane=new QWidget(workspace);
+	m_playlistPane->setObjectName("playoutPlaylistPane");
+	auto *playlistLayout=new QVBoxLayout(m_playlistPane);
+	playlistLayout->setContentsMargins(0,0,0,0);
+	m_operationsPane=new QWidget(workspace);
+	m_operationsPane->setObjectName("playoutOperationsPane");
+	auto *operations=new QVBoxLayout(m_operationsPane);
+	operations->setContentsMargins(0,0,0,0);
+	operations->setSpacing(6);
 
 	// 3) 2-Row Broadcast Control Bar (Row 1: Primary Playout, Row 2: Live Sub-Controls)
 	auto *primaryBar = new QHBoxLayout();
@@ -1088,7 +1173,12 @@ void LiveSuiteDockWidget::setupUi()
 	primaryBar->addWidget(m_standbyCueButton, 2);
 	primaryBar->addWidget(m_videoCueButton, 3);
 	primaryBar->addWidget(m_returnNowButton, 2);
-	mainLayout->addLayout(primaryBar);
+	auto *legacyTransport=new QWidget(m_operationsPane);
+	auto *legacyLayout=new QVBoxLayout(legacyTransport);
+	legacyLayout->setContentsMargins(0,0,0,0);
+	legacyLayout->addLayout(primaryBar);
+	operations->addWidget(legacyTransport);
+	legacyTransport->hide();
 
 	auto *subCtrlBar = new QHBoxLayout();
 	subCtrlBar->setSpacing(5);
@@ -1114,7 +1204,7 @@ void LiveSuiteDockWidget::setupUi()
 	subCtrlBar->addWidget(m_pauseResumeButton, 2);
 	subCtrlBar->addWidget(m_nextButton, 1);
 	subCtrlBar->addWidget(m_returnAfterCurrentButton, 2);
-	mainLayout->addLayout(subCtrlBar);
+	legacyLayout->addLayout(subCtrlBar);
 
 	// 4) Compact Audio Routing & Pre-Play Level Strip
 	auto *audioStrip = new QHBoxLayout();
@@ -1130,8 +1220,9 @@ void LiveSuiteDockWidget::setupUi()
 	m_mediaAudioModeCombo->addItem(
 		QString::fromUtf8(mt_text("AudioModePaOnly", "PA 출력만 (방송 음소거)")),
 		QStringLiteral("pa_only"));
-	m_mediaAudioModeCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
-	m_mediaAudioModeCombo->setMinimumWidth(160);
+	m_mediaAudioModeCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	m_mediaAudioModeCombo->setMinimumContentsLength(7);
+	m_mediaAudioModeCombo->setMaximumWidth(126);
 
 	m_mediaVolumeSlider = new QSlider(Qt::Horizontal, contentWidget);
 	m_mediaVolumeSlider->setRange(-600, 0);
@@ -1148,9 +1239,226 @@ void LiveSuiteDockWidget::setupUi()
 		QStringLiteral("font-family: 'Consolas', monospace; font-size: 11px; color: #C5CDD9;"));
 
 	audioStrip->addWidget(m_mediaAudioModeCombo);
+	m_mediaVolumeSlider->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
 	audioStrip->addWidget(m_mediaVolumeSlider, 1);
 	audioStrip->addWidget(m_mediaVolumeLabel);
-	mainLayout->addLayout(audioStrip);
+	operations->addLayout(audioStrip);
+	operations->addWidget(m_audioMeterContainer);
+	operations->addLayout(nextRow);
+	auto *sourcePanel = new QWidget(m_operationsPane);
+	auto *sourceLayout = new QVBoxLayout(sourcePanel);
+	sourceLayout->setContentsMargins(0,0,0,0);
+	auto *targets = new QComboBox(sourcePanel);
+	m_sceneTargets=targets;
+	targets->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	targets->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+	sourceLayout->addWidget(targets);
+	auto *device = new QLabel(sourcePanel);
+	device->setWordWrap(true);
+	operations->insertWidget(operations->indexOf(m_audioMeterContainer),device);
+	device->setToolTip(QStringLiteral("OBS 설정 → 오디오 → 고급 → 모니터링 장치"));
+	device->setStyleSheet(QStringLiteral("color:#AEBBCB;font-size:12px;"));
+	auto *buttons = new QHBoxLayout();
+	auto *apply = new QPushButton(QStringLiteral("편성 적용"),sourcePanel);
+	apply->setStyleSheet(QStringLiteral("QPushButton:enabled{background:#1D8179;color:#FFFFFF;font-weight:bold;}"));
+	auto *play = new QPushButton(QStringLiteral("재생"),sourcePanel);
+	auto *pause = new QPushButton(QStringLiteral("일시정지"),sourcePanel);
+	auto *stop = new QPushButton(QStringLiteral("정지"),sourcePanel);
+	play->setStyleSheet(QStringLiteral("QPushButton:enabled{background:#167B72;color:white;font-weight:bold;}"));
+	for(auto *button:{play,pause,stop,apply}){button->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);buttons->addWidget(button);}
+	sourceLayout->addLayout(buttons);
+	operations->insertWidget(0,sourcePanel);
+	operations->addStretch(1);
+	auto selectedSource=[this]{
+		return std::unique_ptr<obs_source_t,decltype(&obs_source_release)>(
+			selectedPlayout(),obs_source_release);
+	};
+	connect(apply,&QPushButton::clicked,this,[this,selectedSource]{
+		auto source=selectedSource();
+		if(!source)return;
+		const auto state=obs_source_media_get_state(source.get());
+		if(state==OBS_MEDIA_STATE_PLAYING||state==OBS_MEDIA_STATE_PAUSED){
+			const auto answer=QMessageBox::question(this,QStringLiteral("송출 중 편성 변경"),
+				QStringLiteral("현재 영상은 끝까지 송출합니다. 이후 순서에 변경된 편성 %1개를 적용할까요?\n현재 영상이 바뀌었으면 확정 시점의 영상이 기준입니다.").arg(m_rows.size()),
+				QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel);
+			if(answer!=QMessageBox::Yes||obs_source_removed(source.get()))return;
+		}
+		QStringList paths, ids;
+		QList<double> gains;
+		Repeats repeats;
+		repeats.rounds=m_totalLoopCombo->currentData().toInt();
+		for(const auto &row:m_rows){
+			if(!row.data.enabled)continue;
+			paths<<row.data.filePath;
+			gains<<row.data.gainDb;
+			ids<<row.itemId;
+			repeats.items<<row.data.repeatCount;
+		}
+		auto cfg=obs_data_create();
+		storeList(cfg,paths,repeats,ids,gains);
+		obs_data_set_int(cfg,"cue_delay_ms",m_aiClipMixer->config().activateDelayMs);
+		const auto endMode=m_endActionCombo->currentData().toString();
+		std::unique_ptr<obs_source_t,decltype(&obs_source_release)> target(
+			obs_get_source_by_name(m_returnSceneCombo->currentText().toUtf8().constData()),obs_source_release);
+		if(endMode=="return_scene"&&(!target||!obs_scene_from_source(target.get()))){
+			obs_data_release(cfg);
+			QMessageBox::warning(this,QStringLiteral("복귀 씬 확인"),QStringLiteral("유효한 OBS 복귀 씬을 선택해 주세요."));
+			return;
+		}
+		obs_data_set_string(cfg,"end_mode",endMode.toUtf8().constData());
+		obs_data_set_string(cfg,"return_uuid",target?obs_source_get_uuid(target.get()):"");
+		obs_data_set_string(cfg,"return_transition",m_returnTransitionCombo->currentText().toUtf8().constData());
+		obs_data_set_int(cfg,"return_ms",m_returnTransitionMsSpin->value());
+		obs_data_set_int(cfg,"fade_ms",m_clipTransitionCombo->currentData().toString()=="fade"
+			?m_clipTransitionMsSpin->value():0);
+		obs_source_update(source.get(),cfg);
+		obs_data_release(cfg);
+		obs_source_set_monitoring_enabled(source.get(),false);
+	});
+	connect(play,&QPushButton::clicked,this,&LiveSuiteDockWidget::onPlayClicked);
+	connect(pause,&QPushButton::clicked,this,&LiveSuiteDockWidget::onPauseResumeClicked);
+	connect(stop,&QPushButton::clicked,this,[selectedSource]{if(auto source=selectedSource())obs_source_media_stop(source.get());});
+	connect(m_mediaAudioModeCombo,&QComboBox::activated,this,[this,selectedSource](int){
+		if(auto source=selectedSource()){
+			const auto mode=m_mediaAudioModeCombo->currentData().toString();
+			std::unique_ptr<obs_source_t,decltype(&obs_source_release)> router(findRouterFilter(source.get()),obs_source_release);
+			if(mode!="output_only"&&(!router||!obs_source_enabled(router.get()))){
+				QMessageBox::warning(this,QStringLiteral("PA 경로 확인"),
+					QStringLiteral("먼저 SJ-Audio Router 독의 미디어 추가에서 이 장면 소스를 등록하고 필터를 켜세요."));
+				return;
+			}
+			applyPlayoutRoute(source.get(),mode,true);
+		}
+	});
+	auto *timer=new QTimer(sourcePanel);
+	connect(timer,&QTimer::timeout,this,[this,targets,device,apply,play,pause,stop,buttons,selectedSource]{
+		if(!targets->view()->isVisible()){
+			const auto selected=targets->currentData();
+			QSignalBlocker blocker(targets);
+			targets->clear();
+			targets->addItem(QStringLiteral("MediaTap Playout 소스 선택"));
+			obs_enum_sources([](void *data,obs_source_t *source){
+				if(!strcmp(obs_source_get_id(source),"mediatap_playout_source"))
+					static_cast<QComboBox*>(data)->addItem(QString::fromUtf8(obs_source_get_name(source)),
+						QString::fromUtf8(obs_source_get_uuid(source)));
+				return true;
+			},targets);
+			const int index=targets->findData(selected);
+			targets->setCurrentIndex(index>0?index:targets->count()==2?1:0);
+		}
+		const char *monitor=nullptr,*id=nullptr;
+		obs_get_audio_monitoring_device(&monitor,&id);
+		device->setText(QStringLiteral("PA 장치 · %1").arg(monitor?QString::fromUtf8(monitor):QStringLiteral("미설정")));
+		auto source=selectedSource();
+		const bool selectionChanged=m_sceneSourceSelected!=bool(source);
+		m_sceneSourceSelected=bool(source);
+		for(int i=0;i<buttons->count();++i)buttons->itemAt(i)->widget()->setVisible(true);
+		if(!source){
+			m_onAirBadge->setText(QStringLiteral("○ 대기"));
+			m_nowPlayingLabel->setText(QStringLiteral("장면 소스를 선택하세요"));
+			m_nowPlayingLabel->setStyleSheet(QStringLiteral("color:#D6E0EB;font-size:13px;font-weight:bold;"));
+		}
+		if(selectionChanged&&!source){
+			const QSignalBlocker blocker(m_mediaAudioModeCombo);
+			m_mediaAudioModeCombo->setCurrentIndex(m_mediaAudioModeCombo->findData(m_aiClipMixer->config().mediaAudioMode));
+			resetMonitorUi();
+			updateRowVisuals();
+			updateNextClipLabel();
+			updateRuntimeTotals();
+			onPlayStateChanged(m_aiClipMixer->playState());
+		}
+		if(source){
+			auto cfg=obs_source_get_settings(source.get());
+			Repeats repeats;
+			const auto paths=playlist(cfg,&repeats);
+			obs_data_release(cfg);
+			QList<qint64> lengths;
+			for(const auto &path:paths){
+				const auto row=std::find_if(m_rows.cbegin(),m_rows.cend(),[&](const RuntimeRow &entry){return entry.data.filePath==path;});
+				lengths<<(row!=m_rows.cend()&&row->data.durationMs>0?row->data.durationMs:unknown);
+			}
+			calldata_t cd{};
+			proc_handler_call(obs_source_get_proc_handler(source.get()),"sj_status",&cd);
+			const Cursor cursor{int(calldata_int(&cd,"index")),calldata_int(&cd,"play"),calldata_int(&cd,"round")};
+			const auto peak=calldata_int(&cd,"peak");
+			const auto activeId=QString::fromUtf8(calldata_string(&cd,"item"));
+			const auto activePath=QString::fromUtf8(calldata_string(&cd,"path"));
+			const bool pending=calldata_bool(&cd,"pending");
+			calldata_free(&cd);
+			const auto state=obs_source_media_get_state(source.get());
+			const bool samePlaylist=paths.size()==m_rows.size()&&std::equal(paths.cbegin(),paths.cend(),m_rows.cbegin(),
+				[](const QString &path,const RuntimeRow &row){return path==row.data.filePath;});
+			for(int row=0;row<m_playlistTable->rowCount();++row){
+				const bool active=(m_rows.value(row).itemId==activeId||(samePlaylist&&!pending&&row==cursor.index))&&
+					state==OBS_MEDIA_STATE_PLAYING&&obs_source_active(source.get());
+				const bool done=samePlaylist&&(row<cursor.index||state==OBS_MEDIA_STATE_ENDED);
+				if(auto *badge=m_playlistTable->item(row,kColStatus)){
+					badge->setText(active?QStringLiteral("▶"):done?QStringLiteral("✓"):QString());
+					badge->setForeground(QColor(active?"#FF9B9B":"#69E8CB"));
+				}
+				for(int col=0;col<kColCount;++col)
+					if(auto *cell=m_playlistTable->item(row,col))cell->setBackground(active?QBrush(QColor("#68262E")):QBrush());
+			}
+			const auto position=obs_source_media_get_time(source.get());
+			const bool ended=state==OBS_MEDIA_STATE_ENDED;
+			const bool playing=state==OBS_MEDIA_STATE_PLAYING;
+			const bool paused=state==OBS_MEDIA_STATE_PAUSED;
+			m_onAirBadge->setText(playing?"● 송출 중":paused?"Ⅱ 일시정지":ended?"✓ 송출 완료":(!obs_source_active(source.get())&&obs_source_showing(source.get())&&obs_source_get_width(source.get())>0)?"● 프리뷰 준비":"○ 대기");
+			m_onAirBadge->setStyleSheet(QString::fromUtf8(playing?kBadgeOnAirStyle:kBadgeReadyStyle));
+			const auto name=QFileInfo(activePath.isEmpty()?paths.value(cursor.index):activePath).fileName();
+			m_nowPlayingLabel->setText(name);
+			m_nowPlayingLabel->setToolTip(name);
+			auto upcoming=cursor;
+			const bool hasNext=!ended&&!paths.empty()&&upcoming.advance(repeats);
+			m_nextClipLabel->setText(hasNext?QFileInfo(paths.value(upcoming.index)).fileName():ended?"마지막 화면 유지":"—");
+			m_clipRepeatLabel->setText(paths.empty()?QString():QString("%1회차").arg(cursor.play));
+			const float db=playing&&peak>0?float(20*std::log10(peak/1000000.0)):-60.f;
+			m_audioMeterBar->setLevelDb(db,db);
+			m_audioPeakLabel->setText(db<=-60?QStringLiteral("−∞ dB"):QStringLiteral("%1 dB").arg(db,0,'f',1));
+			{
+				const QSignalBlocker blocker(m_mediaAudioModeCombo);
+
+				std::unique_ptr<obs_source_t,decltype(&obs_source_release)> router(findRouterFilter(source.get()),obs_source_release);
+				bool pa=false;
+				if(router){
+					auto routeSettings=obs_source_get_settings(router.get());
+					pa=obs_source_enabled(router.get())&&obs_data_get_bool(routeSettings,"pa_on");
+					obs_data_release(routeSettings);
+				}
+				const char *route=pa?(obs_source_get_audio_mixers(source.get())?"pa_and_output":"pa_only"):"output_only";
+				m_mediaAudioModeCombo->setCurrentIndex(m_mediaAudioModeCombo->findData(QString::fromLatin1(route)));
+				device->setText(router?(pa?QStringLiteral("SJ-Audio Router · PA 켜짐"):QStringLiteral("SJ-Audio Router · PA 꺼짐")):
+					QStringLiteral("PA · SJ-Audio Router에서 장면 소스를 등록하세요"));
+				device->setToolTip(QStringLiteral("PA 스피커와 음량은 SJ-Audio Router에서 설정합니다."));
+			}
+			const auto duration=obs_source_media_get_duration(source.get());
+			if(cursor.index>=0&&cursor.index<lengths.size()&&duration>0)lengths[cursor.index]=duration;
+			const auto times=calculate(lengths,repeats,cursor,obs_source_media_get_time(source.get()));
+			auto display=[](qint64 ms){return ms==unlimited?QStringLiteral("∞"):ms<0?QStringLiteral("미확정"):formatHms(ms);};
+			m_totalDurationLabel->setText(display(times.total));
+			m_totalRemainingLabel->setText(pending?QStringLiteral("적용 대기"):display(ended?0:times.left));
+			apply->setText(pending?QStringLiteral("적용 대기"):QStringLiteral("편성 적용"));
+			m_countdownLabel->setText(display(ended?0:times.playLeft));
+			const int percent=duration>0?int(std::clamp<qint64>(position*100/duration,0,100)):0;
+			m_progressBar->setValue(percent);
+			m_progressPercentLabel->setText(QString("%1 %").arg(percent));
+		}
+		const auto state=source?obs_source_media_get_state(source.get()):OBS_MEDIA_STATE_NONE;
+		const bool playing=state==OBS_MEDIA_STATE_PLAYING,paused=state==OBS_MEDIA_STATE_PAUSED;
+		apply->setEnabled(bool(source));
+		play->setEnabled(source&&obs_source_active(source.get())&&!playing);
+		stop->setEnabled(bool(source)&&(playing||paused||state==OBS_MEDIA_STATE_ENDED));
+		for(auto *button:{m_prevButton,m_videoCueButton,m_pauseResumeButton,m_returnNowButton,m_nextButton})
+			if(m_sceneSourceSelected)button->setEnabled(false);
+		if(!m_sceneSourceSelected)updateTransportState();
+		pause->setEnabled(playing||paused);
+		pause->setText(paused?QStringLiteral("계속"):QStringLiteral("일시정지"));
+		m_mediaVolumeSlider->setVisible(!source);
+		m_mediaVolumeLabel->setVisible(!source);
+		play->setText(state==OBS_MEDIA_STATE_ENDED?QStringLiteral("다시 재생"):QStringLiteral("재생"));
+	});
+	timer->start(350);
+
 
 	// 5) 7-Column Playlist Table (supports mouse drag reordering, right-click menu, and Explorer file drop)
 	auto *plTable = new PlaylistTableWidget(0, kColCount, contentWidget);
@@ -1197,7 +1505,9 @@ void LiveSuiteDockWidget::setupUi()
 		selHdr->setToolTip(QStringLiteral("클릭하여 전체 선택 / 전체 해제"));
 	}
 
-	mainLayout->addWidget(m_playlistTable, 1);
+	playlistLayout->addWidget(m_playlistTable,1);
+	m_playlistTable->setObjectName("playoutPlaylistTable");
+	m_playlistTable->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 
 	// 6) 6-Button Table Toolbar (+ 추가 | 삭제 | ▲ 위로 | ▼ 아래로 | 복제 | 편집)
 	auto *tableBar = new QHBoxLayout();
@@ -1223,10 +1533,15 @@ void LiveSuiteDockWidget::setupUi()
 	tableBar->addWidget(m_moveDownButton);
 	tableBar->addWidget(m_duplicateClipButton);
 	tableBar->addWidget(m_editClipButton);
-	mainLayout->addLayout(tableBar);
+	playlistLayout->addLayout(tableBar);
+	for(auto *button:{m_addClipButton,m_deleteClipButton,m_moveUpButton,m_moveDownButton,m_duplicateClipButton,m_editClipButton})
+		button->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+	m_moveUpButton->setText(QStringLiteral("↑"));
+	m_moveDownButton->setText(QStringLiteral("↓"));
 
 	// 7) Collapsible Bottom 4-Row Control Panel (전체 반복 / 기본 전환 / 종료 동작 / 종료 전환)
 	m_bottomOptionsToggleBtn = new QPushButton(QStringLiteral("▼ 반복 / 전환 옵션"), contentWidget);
+	m_bottomOptionsToggleBtn->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
 	m_bottomOptionsToggleBtn->setCheckable(true);
 	m_bottomOptionsToggleBtn->setChecked(true);
 	m_bottomOptionsToggleBtn->setStyleSheet(QString::fromUtf8(kSectionToggleBtnStyle));
@@ -1259,7 +1574,7 @@ void LiveSuiteDockWidget::setupUi()
 	m_clipTransitionMsSpin->setRange(50, 3000);
 	m_clipTransitionMsSpin->setSingleStep(50);
 	m_clipTransitionMsSpin->setSuffix(QStringLiteral(" ms"));
-	m_clipTransitionMsSpin->setValue(400);
+	m_clipTransitionMsSpin->setValue(300);
 
 	m_endActionCombo = new QComboBox(m_bottomOptionsPanel);
 	m_endActionCombo->addItem(QStringLiteral("복귀 씬 전환"), QStringLiteral("return_scene"));
@@ -1271,7 +1586,7 @@ void LiveSuiteDockWidget::setupUi()
 	m_returnTransitionMsSpin->setRange(50, 5000);
 	m_returnTransitionMsSpin->setSingleStep(50);
 	m_returnTransitionMsSpin->setSuffix(QStringLiteral(" ms"));
-	m_returnTransitionMsSpin->setValue(500);
+	m_returnTransitionMsSpin->setValue(1000);
 
 	ctrlGrid->addWidget(new QLabel(QStringLiteral("전체 반복"), m_bottomOptionsPanel), 0, 0);
 	ctrlGrid->addWidget(m_totalLoopCombo, 0, 1);
@@ -1288,44 +1603,37 @@ void LiveSuiteDockWidget::setupUi()
 	ctrlGrid->addWidget(m_returnTransitionCombo, 3, 1);
 	ctrlGrid->addWidget(m_returnTransitionMsSpin, 3, 2);
 
+	for(auto *combo:{m_totalLoopCombo,m_clipTransitionCombo,m_endActionCombo,m_returnTransitionCombo})
+		combo->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
 	ctrlGrid->setColumnStretch(1, 2);
 	ctrlGrid->setColumnStretch(2, 1);
 	mainLayout->addWidget(m_bottomOptionsPanel);
 
 	// 8) Bottom Total Runtime Summary Bar
-	auto *summaryFrame = new QFrame(contentWidget);
-	summaryFrame->setStyleSheet(QStringLiteral(
-		"QFrame#summaryFrame { background-color: #131720; border: 1px solid #2A3140; "
-		"border-radius: 5px; }"));
-	summaryFrame->setObjectName(QStringLiteral("summaryFrame"));
-	auto *sumLayout = new QHBoxLayout(summaryFrame);
-	sumLayout->setContentsMargins(10, 6, 10, 6);
-	sumLayout->setSpacing(8);
-
-	auto *totTitle = new QLabel(QStringLiteral("전체 시간"), summaryFrame);
-	totTitle->setStyleSheet(QStringLiteral("color: #9AA5B8; font-size: 11px;"));
-	m_totalDurationLabel = new QLabel(QStringLiteral("00:00:00"), summaryFrame);
-	m_totalDurationLabel->setStyleSheet(QStringLiteral(
-		"color: #FFFFFF; font-family: 'Consolas', monospace; font-size: 14pt; font-weight: bold;"));
-
-	auto *sep = new QFrame(summaryFrame);
-	sep->setFrameShape(QFrame::VLine);
-	sep->setStyleSheet(QStringLiteral("color: #343C4E;"));
-
-	auto *remTitle = new QLabel(QStringLiteral("남은 시간"), summaryFrame);
-	remTitle->setStyleSheet(QStringLiteral("color: #9AA5B8; font-size: 11px;"));
-	m_totalRemainingLabel = new QLabel(QStringLiteral("-00:00:00"), summaryFrame);
-	m_totalRemainingLabel->setStyleSheet(QStringLiteral(
-		"color: #69F0AE; font-family: 'Consolas', monospace; font-size: 14pt; font-weight: bold;"));
-
-	sumLayout->addWidget(totTitle);
-	sumLayout->addWidget(m_totalDurationLabel);
-	sumLayout->addStretch(1);
-	sumLayout->addWidget(sep);
-	sumLayout->addStretch(1);
-	sumLayout->addWidget(remTitle);
-	sumLayout->addWidget(m_totalRemainingLabel);
-	mainLayout->addWidget(summaryFrame);
+	auto *sumLayout = new QHBoxLayout();
+	sumLayout->setSpacing(5);
+	const auto addClock = [sumLayout,monitorCard](const QString &name,QLabel *value) {
+		auto *cell=new QVBoxLayout();
+		cell->setSpacing(2);
+		auto *label=new QLabel(name,monitorCard);
+		label->setAlignment(Qt::AlignCenter);
+		label->setStyleSheet(QStringLiteral("color:#B8C4D3;font-size:11px;"));
+		value->setAlignment(Qt::AlignCenter);
+		cell->addWidget(label);
+		cell->addWidget(value);
+		sumLayout->addLayout(cell,1);
+	};
+	m_totalRemainingLabel=new QLabel(QStringLiteral("00:00:00"),monitorCard);
+	m_totalRemainingLabel->setObjectName("playoutTotalRemaining");
+	m_totalRemainingLabel->setStyleSheet(QStringLiteral("color:#69E8CB;font: bold 23px Consolas;"));
+	m_totalDurationLabel=new QLabel(QStringLiteral("00:00:00"),monitorCard);
+	m_totalDurationLabel->setStyleSheet(QStringLiteral("color:#EDF2F7;font: bold 18px Consolas;"));
+	addClock(QStringLiteral("편성 전체 남음"),m_totalRemainingLabel);
+	addClock(QStringLiteral("현재 영상 남음"),m_countdownLabel);
+	addClock(QStringLiteral("편성 전체 길이"),m_totalDurationLabel);
+	m_headlineLayout->addLayout(sumLayout,2);
+	m_compactLayout=width()>=680;
+	updateDockLayout(width());
 
 	// 9) Collapsible Settings Drawer (collapsed by default, auto-refreshes OBS lists on open)
 	m_settingsPanel = new QWidget(contentWidget);
@@ -1432,7 +1740,7 @@ void LiveSuiteDockWidget::setupUi()
 	connect(m_nextButton, &QPushButton::clicked, this, &LiveSuiteDockWidget::onNextClipClicked);
 
 	connect(m_mediaAudioModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
-		this, [this](int) { onConfigChanged(); });
+		this, [this](int) { if(!m_sceneSourceSelected)onConfigChanged(); });
 	connect(m_mediaVolumeSlider, &QSlider::valueChanged, this, [this](int value) {
 		const double db = static_cast<double>(value) / 10.0;
 		updateMediaVolumeLabel(db);
@@ -1550,6 +1858,7 @@ void LiveSuiteDockWidget::refreshLists()
 		m_returnTransitionCombo->addItem(
 			QString::fromUtf8(AiClipMixer::kKeepTransitionLabel),
 			QStringLiteral("keep"));
+		m_returnTransitionCombo->addItem(QStringLiteral("[자동 페이드]"),QStringLiteral("timed"));
 
 		obs_frontend_source_list transitions = {};
 		obs_frontend_get_transitions(&transitions);
@@ -2728,53 +3037,14 @@ void LiveSuiteDockWidget::onTableContextMenuRequested(const QPoint &pos)
 	if (row >= 0 && row < m_rows.size()) {
 		m_playlistTable->selectRow(row);
 
-		const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-		const bool playable = isRowPlayable(row);
-		const bool hasReturnScene =
-			m_returnSceneCombo && !m_returnSceneCombo->currentText().isEmpty();
-		const bool canCuePvw =
-			playable &&
-			(st == AiClipMixer::PlayState::IDLE ||
-			 st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
-			 st == AiClipMixer::PlayState::STANDBY);
-		const bool isCurrentActiveRow =
-			m_aiClipMixer->isActive() && m_rows[row].itemId == m_playingItemId;
-
-		QAction *actPreview = menu.addAction(QStringLiteral("프리뷰 대기 (PVW 첫 프레임)"));
-		actPreview->setEnabled(canCuePvw);
-		connect(actPreview, &QAction::triggered, this, [this, row]() {
-			cuePreviewAtRow(row);
-		});
-
-		const bool isLivePlaying =
-			(st == AiClipMixer::PlayState::STARTING ||
-			 st == AiClipMixer::PlayState::PLAYING ||
-			 st == AiClipMixer::PlayState::CROSSFADING);
-		QAction *actPlayNow = menu.addAction(
-			isLivePlaying ? QStringLiteral("▶ 이 영상으로 즉시 전환")
-				      : QStringLiteral("▶ 바로 송출 (ON AIR)"));
-		actPlayNow->setEnabled(
-			playable && hasReturnScene && st != AiClipMixer::PlayState::RETURNING);
-		connect(actPlayNow, &QAction::triggered, this, [this, row, st, isLivePlaying]() {
-			if (!m_aiClipMixer || !isRowPlayable(row)) {
-				return;
-			}
-			if (isLivePlaying) {
-				m_currentClipRepeatIndex = 1;
-				m_completedItemIds.remove(m_rows[row].itemId);
-				m_aiClipMixer->JumpToClip(buildClipInfoForRow(row));
-			} else if ((st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
-				    st == AiClipMixer::PlayState::STANDBY) &&
-				   m_rows[row].itemId == m_playingItemId) {
-				syncConfigFromUi(false);
-				m_aiClipMixer->PlayFromStandby();
-			} else {
-				if (st == AiClipMixer::PlayState::PREVIEW_STANDBY) {
-					m_aiClipMixer->CancelPreviewStandby();
-				}
-				startPlaybackAtRow(row);
-			}
-		});
+		std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+		const bool playable=isRowPlayable(row), active=source&&obs_source_active(source.get());
+		auto *cue=menu.addAction(QStringLiteral("프리뷰 첫 화면 준비"));
+		cue->setEnabled(playable&&source&&!active&&obs_frontend_preview_program_mode_active());
+		connect(cue,&QAction::triggered,this,[this,row]{cuePreviewAtRow(row);});
+		auto *playNow=menu.addAction(QStringLiteral("이 영상부터 송출"));
+		playNow->setEnabled(playable&&active);
+		connect(playNow,&QAction::triggered,this,[this,row]{startPlaybackAtRow(row);});
 
 		menu.addSeparator();
 
@@ -2793,7 +3063,6 @@ void LiveSuiteDockWidget::onTableContextMenuRequested(const QPoint &pos)
 		menu.addSeparator();
 
 		QAction *actDelete = menu.addAction(QStringLiteral("삭제"));
-		actDelete->setEnabled(!isCurrentActiveRow);
 		connect(actDelete, &QAction::triggered, this, &LiveSuiteDockWidget::onDeleteClipClicked);
 	} else {
 		menu.addAction(QStringLiteral("영상 파일 추가..."),
@@ -2934,219 +3203,85 @@ void LiveSuiteDockWidget::commitNextClip(const QString &itemId)
 
 void LiveSuiteDockWidget::startPlaybackAtRow(int row)
 {
-	if (!m_aiClipMixer || !isRowPlayable(row)) {
-		return;
-	}
-	syncConfigFromUi(false);
-	const std::string filePath = m_rows[row].data.filePath.toUtf8().toStdString();
-	if (m_aiClipMixer->PlayClip(filePath, m_rows[row].data.gainDb)) {
-		m_completedItemIds.clear();
-		for (int i = 0; i < row; ++i) {
-			if (m_rows[i].data.enabled) {
-				m_completedItemIds.insert(m_rows[i].itemId);
-			}
-		}
-		m_playingItemId = m_rows[row].itemId;
-		m_currentClipRepeatIndex = 1;
-		m_currentPlaylistLoopIndex = 1;
-		updateRowVisuals();
-		updateNextClipLabel();
-		updateRuntimeTotals();
-	}
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(!source||!isRowPlayable(row))return;
+	calldata_t cd{};
+	calldata_set_string(&cd,"item",m_rows[row].itemId.toUtf8().constData());
+	calldata_set_bool(&cd,"play",true);
+	proc_handler_call(obs_source_get_proc_handler(source.get()),"mt_select_item",&cd);
+	calldata_free(&cd);
 }
 
 void LiveSuiteDockWidget::onPlayClicked()
 {
-	if (!m_aiClipMixer) {
-		return;
-	}
-
-	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
-	    st == AiClipMixer::PlayState::STANDBY) {
-		syncConfigFromUi(false);
-		m_aiClipMixer->PlayFromStandby();
-		return;
-	}
-	if (m_aiClipMixer->isActive()) {
-		// Safety lock: only resume if paused; do NOT abort ON AIR playback on accidental click
-		// (dedicated [즉시 복귀] button handles intentional stop/return)
-		if (m_aiClipMixer->isPaused()) {
-			m_aiClipMixer->setPaused(false);
-		}
-		return;
-	}
-
-	const int row = targetStartRow();
-	if (row >= 0) {
-		startPlaybackAtRow(row);
-	}
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source)obs_source_media_play_pause(source.get(),false);
 }
 
 void LiveSuiteDockWidget::cuePreviewAtRow(int row)
 {
-	if (!m_aiClipMixer || !isRowPlayable(row)) {
-		return;
-	}
-
-	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st != AiClipMixer::PlayState::IDLE &&
-	    st != AiClipMixer::PlayState::PREVIEW_STANDBY &&
-	    st != AiClipMixer::PlayState::STANDBY) {
-		return;
-	}
-
-	syncConfigFromUi(false);
-	if (m_aiClipMixer->CuePreview(
-		    m_rows[row].data.filePath.toUtf8().toStdString(),
-		    m_rows[row].data.gainDb)) {
-		if (m_playlistTable && m_playlistTable->currentRow() != row) {
-			const QSignalBlocker b(m_playlistTable);
-			m_playlistTable->selectRow(row);
-		}
-		// Sync auto-detected returnScene into combo if it was previously empty
-		if (m_returnSceneCombo &&
-		    !m_aiClipMixer->config().returnScene.isEmpty() &&
-		    m_returnSceneCombo->currentText() != m_aiClipMixer->config().returnScene) {
-			const QSignalBlocker b(m_returnSceneCombo);
-			const int idx = m_returnSceneCombo->findText(m_aiClipMixer->config().returnScene);
-			if (idx >= 0) {
-				m_returnSceneCombo->setCurrentIndex(idx);
-			}
-		}
-		m_playingItemId = m_rows[row].itemId;
-		m_currentClipRepeatIndex = 1;
-		m_currentPlaylistLoopIndex = 1;
-		updateRowVisuals();
-		updateNextClipLabel();
-		updateRuntimeTotals();
-		updateTransportState();
-	}
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(!source||!isRowPlayable(row))return;
+	calldata_t cd{};
+	calldata_set_string(&cd,"item",m_rows[row].itemId.toUtf8().constData());
+	calldata_set_bool(&cd,"play",false);
+	proc_handler_call(obs_source_get_proc_handler(source.get()),"mt_select_item",&cd);
+	const bool accepted=calldata_bool(&cd,"accepted");
+	calldata_free(&cd);
+	if(accepted)cueScenePlayout(source.get());
 }
 
 void LiveSuiteDockWidget::onStandbyCueClicked()
 {
-	if (!m_aiClipMixer) {
-		return;
-	}
-
-	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st != AiClipMixer::PlayState::IDLE &&
-	    st != AiClipMixer::PlayState::PREVIEW_STANDBY &&
-	    st != AiClipMixer::PlayState::STANDBY) {
-		return;
-	}
-
-	const int row = targetStartRow();
-
-	// If in PREVIEW_STANDBY and OBS Preview drifted to another scene, 1-click restores Preview in 0ms
-	if (st == AiClipMixer::PlayState::PREVIEW_STANDBY &&
-	    !m_aiClipMixer->isPublicPlayoutSceneInPreview()) {
-		if (row < 0 || !isRowPlayable(row) || m_rows[row].itemId == m_playingItemId) {
-			m_aiClipMixer->restorePreviewScene();
-			updateTransportState();
-			return;
-		}
-	}
-
-	if (!isRowPlayable(row)) {
-		return;
-	}
-	cuePreviewAtRow(row);
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source)cueScenePlayout(source.get());
 }
 
 void LiveSuiteDockWidget::onPauseResumeClicked()
 {
-	if (!m_aiClipMixer) {
-		return;
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source){
+		auto state=obs_source_media_get_state(source.get());
+		if(state==OBS_MEDIA_STATE_PLAYING||state==OBS_MEDIA_STATE_PAUSED)
+			obs_source_media_play_pause(source.get(),state==OBS_MEDIA_STATE_PLAYING);
 	}
-
-	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st == AiClipMixer::PlayState::IDLE ||
-	    st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
-	    st == AiClipMixer::PlayState::STANDBY) {
-		onStandbyCueClicked();
-		return;
-	}
-
-	m_aiClipMixer->togglePause();
 }
 
 void LiveSuiteDockWidget::onStopReturnClicked()
 {
-	if (m_aiClipMixer) {
-		m_aiClipMixer->returnImmediately();
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source){
+		calldata_t cd{};
+		proc_handler_call(obs_source_get_proc_handler(source.get()),"mt_return_now",&cd);
+		calldata_free(&cd);
 	}
 }
 
 void LiveSuiteDockWidget::onPrevClipClicked()
 {
-	if (!m_aiClipMixer || m_rows.isEmpty()) {
-		return;
-	}
-
-	if (!m_aiClipMixer->isActive()) {
-		if (m_playlistTable) {
-			const int cur = m_playlistTable->currentRow();
-			const int prevRow = (cur <= 0) ? (m_rows.size() - 1) : (cur - 1);
-			m_playlistTable->selectRow(prevRow);
-		}
-		return;
-	}
-
-	const int activeRow = findRowById(m_playingItemId);
-	int prevRow = -1;
-	for (int i = activeRow - 1; i >= 0; --i) {
-		if (isRowPlayable(i)) {
-			prevRow = i;
-			break;
-		}
-	}
-	if (prevRow < 0) {
-		prevRow = std::max(0, activeRow);
-	}
-	if (!isRowPlayable(prevRow)) {
-		return;
-	}
-	m_currentClipRepeatIndex = 1;
-	m_completedItemIds.remove(m_rows[prevRow].itemId);
-	m_aiClipMixer->JumpToClip(buildClipInfoForRow(prevRow));
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source)obs_source_media_previous(source.get());
 }
 
 void LiveSuiteDockWidget::onNextClipClicked()
 {
-	if (!m_aiClipMixer || m_rows.isEmpty()) {
-		return;
-	}
-
-	if (!m_aiClipMixer->isActive()) {
-		if (m_playlistTable) {
-			const int nextRow = (m_playlistTable->currentRow() + 1) % m_rows.size();
-			m_playlistTable->selectRow(nextRow);
-		}
-		return;
-	}
-
-	const int activeRow = findRowById(m_playingItemId);
-	for (int i = activeRow + 1; i < m_rows.size(); ++i) {
-		if (isRowPlayable(i)) {
-			m_aiClipMixer->JumpToClip(buildClipInfoForRow(i));
-			return;
-		}
-	}
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source)obs_source_media_next(source.get());
 }
 
 void LiveSuiteDockWidget::onEmergencyRecoverClicked()
 {
-	if (m_aiClipMixer) {
-		m_aiClipMixer->emergencyRecover();
-	}
+	onStopReturnClicked();
 }
 
 void LiveSuiteDockWidget::onReturnAfterCurrentToggled(bool checked)
 {
-	if (m_aiClipMixer) {
-		m_aiClipMixer->setReturnAfterCurrent(checked);
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source){
+		calldata_t cd{};
+		calldata_set_bool(&cd,"enabled",checked);
+		proc_handler_call(obs_source_get_proc_handler(source.get()),"mt_return_after_current",&cd);
+		calldata_free(&cd);
 	}
 	if (m_returnAfterCurrentButton) {
 		m_returnAfterCurrentButton->setStyleSheet(QString::fromUtf8(
@@ -3483,6 +3618,7 @@ void LiveSuiteDockWidget::resetMonitorUi()
 
 void LiveSuiteDockWidget::onCountdownTick()
 {
+	if(m_sceneSourceSelected)return;
 	if (m_shuttingDown || !m_aiClipMixer) {
 		return;
 	}
@@ -3492,7 +3628,7 @@ void LiveSuiteDockWidget::onCountdownTick()
 	bool hasAudio = false;
 	if (m_aiClipMixer->getActiveDeckAudioLevel(peakDb, magDb, hasAudio)) {
 		if (m_audioMeterContainer) {
-			m_audioMeterContainer->setVisible(hasAudio);
+			m_audioMeterContainer->setVisible(true);
 		}
 		if (hasAudio) {
 			if (m_audioMeterBar) m_audioMeterBar->setLevelDb(magDb, peakDb);
@@ -3532,7 +3668,7 @@ void LiveSuiteDockWidget::onCountdownTick()
 		m_elapsedLabel->setText(formatHms(clampedTime));
 	}
 	if (m_countdownLabel) {
-		m_countdownLabel->setText(QStringLiteral("-") + formatHms(remainingMs + 999));
+		m_countdownLabel->setText(formatHms(remainingMs + 999));
 		if (remainingMs <= 3000 && !m_aiClipMixer->isStandby()) {
 			m_countdownLabel->setStyleSheet(QString::fromUtf8(kRemainWarn3sStyle));
 		} else if (remainingMs <= 5000 && !m_aiClipMixer->isStandby()) {

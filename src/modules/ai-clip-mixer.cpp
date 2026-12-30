@@ -1,4 +1,5 @@
 #include "ai-clip-mixer.hpp"
+#include "scene-playout.hpp"
 #include "plugin-support.hpp"
 
 #include <obs-audio-controls.h>
@@ -360,29 +361,7 @@ void AiClipMixer::onVolmeterUpdated(
 
 void AiClipMixer::applyMediaAudioRouting()
 {
-	const QString mode = m_config.mediaAudioMode.trimmed();
-	bool enablePa = true;
-	uint32_t mixers = 0x3Fu; // Tracks 1..6
-
-	if (mode == QStringLiteral("output_only")) {
-		enablePa = false;
-		mixers = 0x3Fu;
-	} else if (mode == QStringLiteral("pa_only")) {
-		enablePa = true;
-		mixers = 0x00u;
-	} else {
-		// Default: pa_and_output (Monitor + Stream)
-		enablePa = true;
-		mixers = 0x3Fu;
-	}
-
-	for (int i = 0; i < 2; ++i) {
-		if (!m_deckSource[i]) {
-			continue;
-		}
-		obs_source_set_monitoring_enabled(m_deckSource[i], enablePa);
-		obs_source_set_audio_mixers(m_deckSource[i], mixers);
-	}
+	for(auto *deck:m_deckSource)applyPlayoutRoute(deck,m_config.mediaAudioMode);
 	applyMediaVolume();
 }
 
