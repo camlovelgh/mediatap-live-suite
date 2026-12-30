@@ -6,12 +6,15 @@
 #include <QCheckBox>
 #include <QColor>
 #include <QComboBox>
+#include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDoubleSpinBox>
 #include <QDragEnterEvent>
+#include <QDragMoveEvent>
 #include <QDropEvent>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFont>
@@ -22,14 +25,19 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMetaObject>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPointer>
+#include <QProcess>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
@@ -133,6 +141,171 @@ private:
 	float m_peakDb = -60.0f;
 };
 
+class SeekableProgressBar : public QProgressBar {
+public:
+	using SeekCallback = std::function<void(double)>;
+
+	explicit SeekableProgressBar(QWidget *parent = nullptr) : QProgressBar(parent)
+	{
+		setCursor(Qt::PointingHandCursor);
+	}
+
+	void setSeekCallback(SeekCallback cb) { m_seekCb = std::move(cb); }
+
+protected:
+	void mousePressEvent(QMouseEvent *event) override
+	{
+		if (event && event->button() == Qt::LeftButton && width() > 0) {
+			m_scrubbing = true;
+			triggerSeekAt(event->position().x());
+			event->accept();
+			return;
+		}
+		QProgressBar::mousePressEvent(event);
+	}
+
+	void mouseMoveEvent(QMouseEvent *event) override
+	{
+		if (m_scrubbing && event && (event->buttons() & Qt::LeftButton) && width() > 0) {
+			triggerSeekAt(event->position().x());
+			event->accept();
+			return;
+		}
+		QProgressBar::mouseMoveEvent(event);
+	}
+
+	void mouseReleaseEvent(QMouseEvent *event) override
+	{
+		if (m_scrubbing && event && event->button() == Qt::LeftButton) {
+			if (width() > 0) {
+				triggerSeekAt(event->position().x());
+			}
+			m_scrubbing = false;
+			event->accept();
+			return;
+		}
+		QProgressBar::mouseReleaseEvent(event);
+	}
+
+private:
+	void triggerSeekAt(qreal x)
+	{
+		if (!m_seekCb || width() <= 0) {
+			return;
+		}
+		const double ratio =
+			std::clamp(static_cast<double>(x) / static_cast<double>(width()), 0.0, 1.0);
+		m_seekCb(ratio);
+	}
+
+	SeekCallback m_seekCb;
+	bool m_scrubbing = false;
+};
+
+class PlaylistTableWidget : public QTableWidget {
+public:
+	using RowMoveCallback = std::function<void(int, int)>;
+	using ExternalCanDropCallback = std::function<bool(const QMimeData *)>;
+	using ExternalDropCallback = std::function<void(QDropEvent *)>;
+
+	PlaylistTableWidget(int rows, int columns, QWidget *parent = nullptr)
+		: QTableWidget(rows, columns, parent)
+	{
+		setDragEnabled(true);
+		setAcceptDrops(true);
+		if (viewport()) {
+			viewport()->setAcceptDrops(true);
+		}
+		setDropIndicatorShown(true);
+		setDragDropOverwriteMode(false);
+		setDragDropMode(QAbstractItemView::DragDrop);
+		setDefaultDropAction(Qt::MoveAction);
+	}
+
+	void setCallbacks(RowMoveCallback moveCb,
+			  ExternalCanDropCallback canDropCb,
+			  ExternalDropCallback extDropCb)
+	{
+		m_rowMoveCb = std::move(moveCb);
+		m_canExternalDropCb = std::move(canDropCb);
+		m_externalDropCb = std::move(extDropCb);
+	}
+
+protected:
+	void dragEnterEvent(QDragEnterEvent *event) override
+	{
+		if (!event) {
+			return;
+		}
+		if (event->source() == this || event->source() == viewport()) {
+			QTableWidget::dragEnterEvent(event);
+			return;
+		}
+		if (m_canExternalDropCb && m_canExternalDropCb(event->mimeData())) {
+			event->acceptProposedAction();
+			return;
+		}
+		event->ignore();
+	}
+
+	void dragMoveEvent(QDragMoveEvent *event) override
+	{
+		if (!event) {
+			return;
+		}
+		if (event->source() == this || event->source() == viewport()) {
+			QTableWidget::dragMoveEvent(event);
+			return;
+		}
+		if (m_canExternalDropCb && m_canExternalDropCb(event->mimeData())) {
+			event->acceptProposedAction();
+			return;
+		}
+		event->ignore();
+	}
+
+	void dropEvent(QDropEvent *event) override
+	{
+		if (!event) {
+			return;
+		}
+		if (event->source() != this && event->source() != viewport()) {
+			if (m_externalDropCb && m_canExternalDropCb &&
+			    m_canExternalDropCb(event->mimeData())) {
+				m_externalDropCb(event);
+				return;
+			}
+			event->ignore();
+			return;
+		}
+
+		const int fromRow = currentRow();
+		const QPoint pos = event->position().toPoint();
+		int targetRow = rowAt(pos.y());
+		if (targetRow < 0) {
+			targetRow = rowCount();
+		} else if (QTableWidgetItem *anchor = item(targetRow, 0)) {
+			const QRect rect = visualItemRect(anchor);
+			if (pos.y() > rect.center().y()) {
+				++targetRow;
+			}
+		}
+
+		// Prevent QAbstractItemView::startDrag from clearing items after rebuildPlaylistTable()
+		event->setDropAction(Qt::IgnoreAction);
+		event->accept();
+
+		if (m_rowMoveCb && fromRow >= 0) {
+			m_rowMoveCb(fromRow, targetRow);
+		}
+	}
+
+private:
+	RowMoveCallback m_rowMoveCb;
+	ExternalCanDropCallback m_canExternalDropCb;
+	ExternalDropCallback m_externalDropCb;
+};
+
 namespace {
 
 enum TableCols {
@@ -195,6 +368,10 @@ const char *kBadgePreviewStyle =
 	"QLabel { background-color: #00796B; color: #FFFFFF; font-weight: bold; "
 	"font-size: 10px; padding: 2px 8px; border-radius: 9px; }";
 
+const char *kBadgePreviewDriftStyle =
+	"QLabel { background-color: #F9A825; color: #131720; font-weight: bold; "
+	"font-size: 10px; padding: 2px 8px; border-radius: 9px; }";
+
 const char *kBadgeStandbyStyle =
 	"QLabel { background-color: #E65100; color: #FFFFFF; font-weight: bold; "
 	"font-size: 10px; padding: 2px 8px; border-radius: 9px; }";
@@ -222,6 +399,17 @@ const char *kPrimaryPreviewActiveStyle =
 	"QPushButton { background-color: #00796B; color: #FFFFFF; font-size: 12px; "
 	"font-weight: bold; padding: 9px 8px; border: 1px solid #26A69A; border-radius: 5px; }"
 	"QPushButton:hover { background-color: #00897B; }";
+
+const char *kPrimaryPreviewDriftStyle =
+	"QPushButton { background-color: #F9A825; color: #131720; font-size: 12px; "
+	"font-weight: bold; padding: 9px 8px; border: 1px solid #FFD54F; border-radius: 5px; }"
+	"QPushButton:hover { background-color: #FBC02D; }";
+
+const char *kSectionToggleBtnStyle =
+	"QPushButton { background-color: #181D27; color: #B8C2D4; font-size: 11px; "
+	"font-weight: bold; text-align: left; padding: 5px 8px; "
+	"border: 1px solid #2A3140; border-radius: 4px; }"
+	"QPushButton:hover { background-color: #232A3A; color: #FFFFFF; }";
 
 const char *kPrimaryPlayReadyStyle =
 	"QPushButton { background-color: #1E73E8; color: #FFFFFF; font-size: 13px; "
@@ -570,24 +758,24 @@ void LiveSuiteDockWidget::onFrontendSave(obs_data_t *save_data, bool saving, voi
 	}
 }
 
-void LiveSuiteDockWidget::dragEnterEvent(QDragEnterEvent *event)
+bool LiveSuiteDockWidget::canAcceptExternalDrop(const QMimeData *mimeData) const
 {
-	if (!event || !event->mimeData() || !event->mimeData()->hasUrls()) {
-		return;
+	if (!mimeData || !mimeData->hasUrls()) {
+		return false;
 	}
-	for (const QUrl &url : event->mimeData()->urls()) {
+	for (const QUrl &url : mimeData->urls()) {
 		if (!url.isLocalFile()) {
 			continue;
 		}
 		const QFileInfo fi(url.toLocalFile());
 		if (fi.isDir() || (fi.isFile() && isSupportedVideoFile(fi.filePath()))) {
-			event->acceptProposedAction();
-			return;
+			return true;
 		}
 	}
+	return false;
 }
 
-void LiveSuiteDockWidget::dropEvent(QDropEvent *event)
+void LiveSuiteDockWidget::handleExternalFileDrop(QDropEvent *event)
 {
 	if (!event || !event->mimeData() || !event->mimeData()->hasUrls()) {
 		return;
@@ -620,6 +808,18 @@ void LiveSuiteDockWidget::dropEvent(QDropEvent *event)
 		appendVideoFiles(collected);
 		event->acceptProposedAction();
 	}
+}
+
+void LiveSuiteDockWidget::dragEnterEvent(QDragEnterEvent *event)
+{
+	if (event && canAcceptExternalDrop(event->mimeData())) {
+		event->acceptProposedAction();
+	}
+}
+
+void LiveSuiteDockWidget::dropEvent(QDropEvent *event)
+{
+	handleExternalFileDrop(event);
 }
 
 void LiveSuiteDockWidget::onFrontendEvent(enum obs_frontend_event event, void *data)
@@ -802,11 +1002,28 @@ void LiveSuiteDockWidget::setupUi()
 
 	auto *progRow = new QHBoxLayout();
 	progRow->setSpacing(8);
-	m_progressBar = new QProgressBar(monitorCard);
-	m_progressBar->setRange(0, 100);
-	m_progressBar->setValue(0);
-	m_progressBar->setTextVisible(false);
-	m_progressBar->setFixedHeight(8);
+	auto *seekBar = new SeekableProgressBar(monitorCard);
+	seekBar->setRange(0, 100);
+	seekBar->setValue(0);
+	seekBar->setTextVisible(false);
+	seekBar->setFixedHeight(10);
+	seekBar->setToolTip(QStringLiteral("클릭하거나 드래그하여 재생 위치를 탐색(Seek)합니다"));
+	seekBar->setSeekCallback([this](double ratio) {
+		if (m_shuttingDown || !m_aiClipMixer || !m_aiClipMixer->isActive()) {
+			return;
+		}
+		int64_t curMs = 0;
+		int64_t durMs = 0;
+		if (!m_aiClipMixer->getActiveDeckProgress(curMs, durMs) || durMs <= 0) {
+			return;
+		}
+		const int64_t targetMs =
+			static_cast<int64_t>(std::llround(ratio * static_cast<double>(durMs)));
+		if (m_aiClipMixer->seekActiveDeck(targetMs)) {
+			onCountdownTick();
+		}
+	});
+	m_progressBar = seekBar;
 
 	m_progressPercentLabel = new QLabel(QStringLiteral("0 %"), monitorCard);
 	m_progressPercentLabel->setFixedWidth(36);
@@ -935,8 +1152,13 @@ void LiveSuiteDockWidget::setupUi()
 	audioStrip->addWidget(m_mediaVolumeLabel);
 	mainLayout->addLayout(audioStrip);
 
-	// 5) 7-Column Playlist Table
-	m_playlistTable = new QTableWidget(0, kColCount, contentWidget);
+	// 5) 7-Column Playlist Table (supports mouse drag reordering, right-click menu, and Explorer file drop)
+	auto *plTable = new PlaylistTableWidget(0, kColCount, contentWidget);
+	plTable->setCallbacks(
+		[this](int fromRow, int targetRow) { movePlaylistRow(fromRow, targetRow); },
+		[this](const QMimeData *mime) { return canAcceptExternalDrop(mime); },
+		[this](QDropEvent *ev) { handleExternalFileDrop(ev); });
+	m_playlistTable = plTable;
 	m_playlistTable->setHorizontalHeaderLabels({
 		QStringLiteral("선택"),
 		QString::fromUtf8(mt_text("ColIndex", "번호")),
@@ -952,6 +1174,8 @@ void LiveSuiteDockWidget::setupUi()
 	m_playlistTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
 	m_playlistTable->setAlternatingRowColors(true);
 	m_playlistTable->setShowGrid(false);
+	m_playlistTable->setTextElideMode(Qt::ElideRight);
+	m_playlistTable->setContextMenuPolicy(Qt::CustomContextMenu);
 	m_playlistTable->setMinimumHeight(140);
 	m_playlistTable->verticalHeader()->setDefaultSectionSize(26);
 
@@ -963,12 +1187,12 @@ void LiveSuiteDockWidget::setupUi()
 	hdr->setSectionResizeMode(kColRepeat, QHeaderView::Fixed);
 	hdr->setSectionResizeMode(kColTransition, QHeaderView::Fixed);
 	hdr->setSectionResizeMode(kColTotal, QHeaderView::Fixed);
-	m_playlistTable->setColumnWidth(kColStatus, 36);
-	m_playlistTable->setColumnWidth(kColIndex, 48);
-	m_playlistTable->setColumnWidth(kColDuration, 54);
-	m_playlistTable->setColumnWidth(kColRepeat, 38);
-	m_playlistTable->setColumnWidth(kColTransition, 54);
-	m_playlistTable->setColumnWidth(kColTotal, 56);
+	m_playlistTable->setColumnWidth(kColStatus, 32);
+	m_playlistTable->setColumnWidth(kColIndex, 44);
+	m_playlistTable->setColumnWidth(kColDuration, 46);
+	m_playlistTable->setColumnWidth(kColRepeat, 34);
+	m_playlistTable->setColumnWidth(kColTransition, 44);
+	m_playlistTable->setColumnWidth(kColTotal, 48);
 	if (auto *selHdr = m_playlistTable->horizontalHeaderItem(kColStatus)) {
 		selHdr->setToolTip(QStringLiteral("클릭하여 전체 선택 / 전체 해제"));
 	}
@@ -1001,13 +1225,22 @@ void LiveSuiteDockWidget::setupUi()
 	tableBar->addWidget(m_editClipButton);
 	mainLayout->addLayout(tableBar);
 
-	// 7) Bottom 4-Row Control Panel (전체 반복 / 기본 전환 / 종료 동작 / 종료 전환)
-	auto *ctrlGrid = new QGridLayout();
+	// 7) Collapsible Bottom 4-Row Control Panel (전체 반복 / 기본 전환 / 종료 동작 / 종료 전환)
+	m_bottomOptionsToggleBtn = new QPushButton(QStringLiteral("▼ 반복 / 전환 옵션"), contentWidget);
+	m_bottomOptionsToggleBtn->setCheckable(true);
+	m_bottomOptionsToggleBtn->setChecked(true);
+	m_bottomOptionsToggleBtn->setStyleSheet(QString::fromUtf8(kSectionToggleBtnStyle));
+	m_bottomOptionsToggleBtn->setToolTip(
+		QStringLiteral("클릭하여 반복·전환 옵션을 접거나 펼칩니다 (작은 화면에서 플레이리스트 공간 확보)"));
+	mainLayout->addWidget(m_bottomOptionsToggleBtn);
+
+	m_bottomOptionsPanel = new QWidget(contentWidget);
+	auto *ctrlGrid = new QGridLayout(m_bottomOptionsPanel);
 	ctrlGrid->setContentsMargins(0, 2, 0, 2);
 	ctrlGrid->setHorizontalSpacing(6);
 	ctrlGrid->setVerticalSpacing(5);
 
-	m_totalLoopCombo = new QComboBox(contentWidget);
+	m_totalLoopCombo = new QComboBox(m_bottomOptionsPanel);
 	m_totalLoopCombo->addItem(QStringLiteral("1회 (반복 없음)"), 1);
 	m_totalLoopCombo->addItem(QStringLiteral("2회"), 2);
 	m_totalLoopCombo->addItem(QStringLiteral("3회"), 3);
@@ -1015,46 +1248,49 @@ void LiveSuiteDockWidget::setupUi()
 	m_totalLoopCombo->addItem(QStringLiteral("10회"), 10);
 	m_totalLoopCombo->addItem(QStringLiteral("무한 반복"), 0);
 
-	m_loopProgressLabel = new QLabel(QStringLiteral("현재 1 / 1"), contentWidget);
+	m_loopProgressLabel = new QLabel(QStringLiteral("현재 1 / 1"), m_bottomOptionsPanel);
 	m_loopProgressLabel->setStyleSheet(QStringLiteral("color: #C5CDD9; font-size: 11px;"));
 
-	m_clipTransitionCombo = new QComboBox(contentWidget);
-	m_clipTransitionMsSpin = new QSpinBox(contentWidget);
-	m_clipTransitionMsSpin->setRange(0, 3000);
+	m_clipTransitionCombo = new QComboBox(m_bottomOptionsPanel);
+	m_clipTransitionCombo->addItem(QStringLiteral("페이드 (디졸브)"), QStringLiteral("fade"));
+	m_clipTransitionCombo->addItem(QStringLiteral("컷 (즉시 전환)"), QStringLiteral("cut"));
+
+	m_clipTransitionMsSpin = new QSpinBox(m_bottomOptionsPanel);
+	m_clipTransitionMsSpin->setRange(50, 3000);
 	m_clipTransitionMsSpin->setSingleStep(50);
 	m_clipTransitionMsSpin->setSuffix(QStringLiteral(" ms"));
 	m_clipTransitionMsSpin->setValue(400);
 
-	m_endActionCombo = new QComboBox(contentWidget);
+	m_endActionCombo = new QComboBox(m_bottomOptionsPanel);
 	m_endActionCombo->addItem(QStringLiteral("복귀 씬 전환"), QStringLiteral("return_scene"));
 	m_endActionCombo->addItem(QStringLiteral("프리뷰 장면 전환"), QStringLiteral("preview_scene"));
 	m_endActionCombo->addItem(QStringLiteral("마지막 프레임 정지"), QStringLiteral("hold_last_frame"));
 
-	m_returnTransitionCombo = new QComboBox(contentWidget);
-	m_returnTransitionMsSpin = new QSpinBox(contentWidget);
-	m_returnTransitionMsSpin->setRange(0, 5000);
+	m_returnTransitionCombo = new QComboBox(m_bottomOptionsPanel);
+	m_returnTransitionMsSpin = new QSpinBox(m_bottomOptionsPanel);
+	m_returnTransitionMsSpin->setRange(50, 5000);
 	m_returnTransitionMsSpin->setSingleStep(50);
 	m_returnTransitionMsSpin->setSuffix(QStringLiteral(" ms"));
 	m_returnTransitionMsSpin->setValue(500);
 
-	ctrlGrid->addWidget(new QLabel(QStringLiteral("전체 반복"), contentWidget), 0, 0);
+	ctrlGrid->addWidget(new QLabel(QStringLiteral("전체 반복"), m_bottomOptionsPanel), 0, 0);
 	ctrlGrid->addWidget(m_totalLoopCombo, 0, 1);
 	ctrlGrid->addWidget(m_loopProgressLabel, 0, 2);
 
-	ctrlGrid->addWidget(new QLabel(QStringLiteral("기본 전환"), contentWidget), 1, 0);
+	ctrlGrid->addWidget(new QLabel(QStringLiteral("기본 전환"), m_bottomOptionsPanel), 1, 0);
 	ctrlGrid->addWidget(m_clipTransitionCombo, 1, 1);
 	ctrlGrid->addWidget(m_clipTransitionMsSpin, 1, 2);
 
-	ctrlGrid->addWidget(new QLabel(QStringLiteral("종료 동작"), contentWidget), 2, 0);
+	ctrlGrid->addWidget(new QLabel(QStringLiteral("종료 동작"), m_bottomOptionsPanel), 2, 0);
 	ctrlGrid->addWidget(m_endActionCombo, 2, 1, 1, 2);
 
-	ctrlGrid->addWidget(new QLabel(QStringLiteral("종료 전환"), contentWidget), 3, 0);
+	ctrlGrid->addWidget(new QLabel(QStringLiteral("종료 전환"), m_bottomOptionsPanel), 3, 0);
 	ctrlGrid->addWidget(m_returnTransitionCombo, 3, 1);
 	ctrlGrid->addWidget(m_returnTransitionMsSpin, 3, 2);
 
 	ctrlGrid->setColumnStretch(1, 2);
 	ctrlGrid->setColumnStretch(2, 1);
-	mainLayout->addLayout(ctrlGrid);
+	mainLayout->addWidget(m_bottomOptionsPanel);
 
 	// 8) Bottom Total Runtime Summary Bar
 	auto *summaryFrame = new QFrame(contentWidget);
@@ -1091,25 +1327,36 @@ void LiveSuiteDockWidget::setupUi()
 	sumLayout->addWidget(m_totalRemainingLabel);
 	mainLayout->addWidget(summaryFrame);
 
-	// 9) Collapsible Gear Settings Drawer (collapsed by default)
+	// 9) Collapsible Settings Drawer (collapsed by default, auto-refreshes OBS lists on open)
 	m_settingsPanel = new QWidget(contentWidget);
 	m_settingsPanel->setVisible(false);
 	auto *settingsLayout = new QVBoxLayout(m_settingsPanel);
 	settingsLayout->setContentsMargins(2, 4, 2, 2);
 	settingsLayout->setSpacing(6);
 
-	auto *coreGroup = new QGroupBox(QStringLiteral("핵심 설정 (OBS 연동)"), m_settingsPanel);
+	auto *coreGroup = new QGroupBox(QStringLiteral("방송 / 플레이리스트 설정"), m_settingsPanel);
 	auto *coreLayout = new QVBoxLayout(coreGroup);
 	coreLayout->setContentsMargins(8, 8, 8, 8);
-	coreLayout->setSpacing(5);
+	coreLayout->setSpacing(6);
 
 	auto *coreForm = new QFormLayout();
 	coreForm->setContentsMargins(0, 0, 0, 0);
 	coreForm->setSpacing(5);
 	m_returnSceneCombo = new QComboBox(coreGroup);
 	m_bgmSourceCombo = new QComboBox(coreGroup);
+	m_activateDelaySpin = new QSpinBox(coreGroup);
+	m_activateDelaySpin->setRange(0, 1500);
+	m_activateDelaySpin->setSingleStep(50);
+	m_activateDelaySpin->setSuffix(QStringLiteral(" ms"));
+	m_activateDelaySpin->setSpecialValueText(QStringLiteral("0 ms (즉시 재생)"));
+	m_activateDelaySpin->setToolTip(
+		QStringLiteral("스트림덱/스튜디오 모드에서 스팅거(Stinger) 전환으로 영상 씬이 송출될 때,\n"
+			       "스팅거 그래픽이 화면을 덮을 때까지 첫 프레임을 유지한 뒤 재생을 시작합니다.\n"
+			       "(Cut/Fade 전환은 0 ms 권장)"));
+
 	coreForm->addRow(QStringLiteral("복귀 씬"), m_returnSceneCombo);
 	coreForm->addRow(QStringLiteral("제어 오디오 (마이크/BGM)"), m_bgmSourceCombo);
+	coreForm->addRow(QStringLiteral("전환 시 재생 지연"), m_activateDelaySpin);
 	coreLayout->addLayout(coreForm);
 
 	m_fullMuteCheckBox = new QCheckBox(QStringLiteral("재생 중 완전 음소거 (호스트 마이크용)"), coreGroup);
@@ -1120,55 +1367,44 @@ void LiveSuiteDockWidget::setupUi()
 	m_paDeviceLabel->setStyleSheet(QStringLiteral("color: #B0BAC9; font-size: 11px;"));
 	coreLayout->addWidget(m_paDeviceLabel);
 
-	auto *coreBtnRow = new QHBoxLayout();
-	m_refreshButton = new QPushButton(QStringLiteral("OBS 목록 새로고침"), coreGroup);
-	m_emergencyRecoverButton = new QPushButton(QStringLiteral("긴급 복구 / 마이크 원복"), coreGroup);
-	coreBtnRow->addWidget(m_refreshButton);
-	coreBtnRow->addWidget(m_emergencyRecoverButton);
-	coreLayout->addLayout(coreBtnRow);
-	settingsLayout->addWidget(coreGroup);
-
-	auto *advGroup = new QGroupBox(QStringLiteral("플레이리스트 / 고급 설정"), m_settingsPanel);
-	auto *advLayout = new QVBoxLayout(advGroup);
-	advLayout->setContentsMargins(8, 8, 8, 8);
-	advLayout->setSpacing(5);
-
 	auto *plMgmtRow = new QHBoxLayout();
-	m_newPlaylistBtn = new QPushButton(QStringLiteral("+ 새 플레이리스트"), advGroup);
-	m_delPlaylistBtn = new QPushButton(QStringLiteral("플레이리스트 삭제"), advGroup);
+	m_newPlaylistBtn = new QPushButton(QStringLiteral("+ 새 플레이리스트"), coreGroup);
+	m_delPlaylistBtn = new QPushButton(QStringLiteral("플레이리스트 삭제"), coreGroup);
 	plMgmtRow->addWidget(m_newPlaylistBtn);
 	plMgmtRow->addWidget(m_delPlaylistBtn);
-	advLayout->addLayout(plMgmtRow);
+	coreLayout->addLayout(plMgmtRow);
 
-	auto *advForm = new QFormLayout();
-	advForm->setContentsMargins(0, 0, 0, 0);
-	advForm->setSpacing(5);
-	m_overlaySourceCombo = new QComboBox(advGroup);
-	advForm->addRow(QStringLiteral("영상틀 소스"), m_overlaySourceCombo);
-	advLayout->addLayout(advForm);
+	auto *plBackupRow = new QHBoxLayout();
+	m_exportPlaylistsBtn = new QPushButton(QStringLiteral("백업 내보내기..."), coreGroup);
+	m_exportPlaylistsBtn->setToolTip(QStringLiteral("현재 모든 플레이리스트 구성을 JSON 파일로 내보냅니다"));
+	m_importPlaylistsBtn = new QPushButton(QStringLiteral("백업 불러오기..."), coreGroup);
+	m_importPlaylistsBtn->setToolTip(QStringLiteral("백업한 플레이리스트 JSON 파일을 병합 또는 덮어쓰기로 불러옵니다"));
+	plBackupRow->addWidget(m_exportPlaylistsBtn);
+	plBackupRow->addWidget(m_importPlaylistsBtn);
+	coreLayout->addLayout(plBackupRow);
 
-	m_showOverlayCheckBox = new QCheckBox(QStringLiteral("영상틀 표시"), advGroup);
-	advLayout->addWidget(m_showOverlayCheckBox);
+	auto *overlayTipLabel = new QLabel(
+		QStringLiteral("팁: 영상틀·로고·자막은 OBS 장면 목록의 '[MediaTap] 영상 플레이어' 씬에 소스로 직접 올려 사용하세요."),
+		coreGroup);
+	overlayTipLabel->setWordWrap(true);
+	overlayTipLabel->setStyleSheet(QStringLiteral("color: #9AA5B8; font-size: 11px;"));
+	coreLayout->addWidget(overlayTipLabel);
 
-	m_smartLoupeButton = new QPushButton(QStringLiteral("Smart Loupe ON/OFF"), advGroup);
-	m_smartLoupeButton->setCheckable(true);
-	advLayout->addWidget(m_smartLoupeButton);
-
-	m_modeHintLabel = new QLabel(advGroup);
+	m_modeHintLabel = new QLabel(coreGroup);
 	m_modeHintLabel->setWordWrap(true);
 	m_modeHintLabel->setStyleSheet(QStringLiteral("color: #9AA5B8; font-size: 11px;"));
-	advLayout->addWidget(m_modeHintLabel);
+	coreLayout->addWidget(m_modeHintLabel);
 
-	settingsLayout->addWidget(advGroup);
+	settingsLayout->addWidget(coreGroup);
 	mainLayout->addWidget(m_settingsPanel);
 
 	// Signal connections
 	connect(m_settingsToggleButton, &QPushButton::toggled, this, [this](bool expanded) {
+		if (expanded) {
+			refreshLists();
+		}
 		if (m_settingsPanel) {
 			m_settingsPanel->setVisible(expanded);
-		}
-		if (expanded) {
-			updateMonitoringDeviceLabel();
 		}
 	});
 	connect(m_quickEmergencyButton, &QPushButton::clicked,
@@ -1177,6 +1413,16 @@ void LiveSuiteDockWidget::setupUi()
 		this, &LiveSuiteDockWidget::onPlaylistSelected);
 	connect(m_newPlaylistBtn, &QPushButton::clicked, this, &LiveSuiteDockWidget::onNewPlaylistClicked);
 	connect(m_delPlaylistBtn, &QPushButton::clicked, this, &LiveSuiteDockWidget::onDeletePlaylistClicked);
+	connect(m_exportPlaylistsBtn, &QPushButton::clicked, this, &LiveSuiteDockWidget::onExportPlaylistsClicked);
+	connect(m_importPlaylistsBtn, &QPushButton::clicked, this, &LiveSuiteDockWidget::onImportPlaylistsClicked);
+
+	connect(m_bottomOptionsToggleBtn, &QPushButton::toggled, this, [this](bool expanded) {
+		if (m_bottomOptionsPanel) {
+			m_bottomOptionsPanel->setVisible(expanded);
+		}
+		updateBottomOptionsToggleText();
+		onConfigChanged();
+	});
 
 	connect(m_standbyCueButton, &QPushButton::clicked, this, &LiveSuiteDockWidget::onStandbyCueClicked);
 	connect(m_prevButton, &QPushButton::clicked, this, &LiveSuiteDockWidget::onPrevClipClicked);
@@ -1215,6 +1461,8 @@ void LiveSuiteDockWidget::setupUi()
 		this, &LiveSuiteDockWidget::onTableItemChanged);
 	connect(m_playlistTable, &QTableWidget::cellDoubleClicked,
 		this, &LiveSuiteDockWidget::onTableCellDoubleClicked);
+	connect(m_playlistTable, &QWidget::customContextMenuRequested,
+		this, &LiveSuiteDockWidget::onTableContextMenuRequested);
 
 	connect(m_deleteClipButton, &QPushButton::clicked, this, &LiveSuiteDockWidget::onDeleteClipClicked);
 	connect(m_moveUpButton, &QPushButton::clicked, this, &LiveSuiteDockWidget::onMoveUpClicked);
@@ -1224,14 +1472,14 @@ void LiveSuiteDockWidget::setupUi()
 
 	connect(m_totalLoopCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
 		this, [this](int) { onConfigChanged(); updateRuntimeTotals(); });
-	connect(m_clipTransitionCombo, &QComboBox::currentTextChanged,
-		this, &LiveSuiteDockWidget::onConfigChanged);
+	connect(m_clipTransitionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+		this, [this](int) { onConfigChanged(); });
 	connect(m_clipTransitionMsSpin, QOverload<int>::of(&QSpinBox::valueChanged),
 		this, [this](int) { onConfigChanged(); });
 	connect(m_endActionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
 		this, [this](int) { onConfigChanged(); });
-	connect(m_returnTransitionCombo, &QComboBox::currentTextChanged,
-		this, &LiveSuiteDockWidget::onConfigChanged);
+	connect(m_returnTransitionCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+		this, [this](int) { onConfigChanged(); });
 	connect(m_returnTransitionMsSpin, QOverload<int>::of(&QSpinBox::valueChanged),
 		this, [this](int) { onConfigChanged(); });
 
@@ -1239,19 +1487,12 @@ void LiveSuiteDockWidget::setupUi()
 		this, &LiveSuiteDockWidget::onConfigChanged);
 	connect(m_bgmSourceCombo, &QComboBox::currentTextChanged,
 		this, &LiveSuiteDockWidget::onConfigChanged);
-	connect(m_overlaySourceCombo, &QComboBox::currentTextChanged,
-		this, &LiveSuiteDockWidget::onConfigChanged);
+	connect(m_activateDelaySpin, QOverload<int>::of(&QSpinBox::valueChanged),
+		this, [this](int) { onConfigChanged(); });
 	connect(m_fullMuteCheckBox, &QCheckBox::toggled,
-		this, &LiveSuiteDockWidget::onConfigChanged);
-	connect(m_showOverlayCheckBox, &QCheckBox::toggled,
 		this, &LiveSuiteDockWidget::onConfigChanged);
 	connect(m_returnAfterCurrentButton, &QPushButton::toggled,
 		this, &LiveSuiteDockWidget::onReturnAfterCurrentToggled);
-	connect(m_refreshButton, &QPushButton::clicked, this, &LiveSuiteDockWidget::refreshLists);
-	connect(m_emergencyRecoverButton, &QPushButton::clicked,
-		this, &LiveSuiteDockWidget::onEmergencyRecoverClicked);
-	connect(m_smartLoupeButton, &QPushButton::clicked,
-		this, &LiveSuiteDockWidget::onSmartLoupeToggled);
 }
 
 void LiveSuiteDockWidget::populateComboBox(
@@ -1288,48 +1529,65 @@ void LiveSuiteDockWidget::refreshLists()
 	SourceLists sourceLists;
 	obs_enum_sources(enumSourcesCallback, &sourceLists);
 
-	QStringList returnTransitionItems;
-	returnTransitionItems.append(QString::fromUtf8(AiClipMixer::kKeepTransitionLabel));
-
-	QStringList clipTransitionItems;
-	clipTransitionItems.append(QString::fromUtf8(AiClipMixer::kAutoFadeTransitionLabel));
-	clipTransitionItems.append(QString::fromUtf8(AiClipMixer::kKeepTransitionLabel));
-
-	obs_frontend_source_list transitions = {};
-	obs_frontend_get_transitions(&transitions);
-	for (size_t i = 0; i < transitions.sources.num; ++i) {
-		obs_source_t *tr = transitions.sources.array[i];
-		const char *name = tr ? obs_source_get_name(tr) : nullptr;
-		if (name && name[0] != '\0') {
-			const QString qName = QString::fromUtf8(name);
-			returnTransitionItems.append(qName);
-			clipTransitionItems.append(qName);
-		}
-	}
-	obs_frontend_source_list_free(&transitions);
-
 	QStringList audioItems;
 	audioItems.append(QString::fromUtf8(AiClipMixer::kNoneAudioLabel));
 	audioItems.append(sourceLists.audioSources);
 
-	QStringList overlayItems;
-	overlayItems.append(QString::fromUtf8(AiClipMixer::kNoneAudioLabel));
-	overlayItems.append(sourceLists.allSources);
-
 	const AiClipConfig &cfg = m_aiClipMixer->config();
 	populateComboBox(m_returnSceneCombo, scenes, cfg.returnScene);
-	populateComboBox(m_clipTransitionCombo, clipTransitionItems, cfg.clipTransition);
-	populateComboBox(m_returnTransitionCombo, returnTransitionItems, cfg.returnTransition);
 	populateComboBox(m_bgmSourceCombo, audioItems, cfg.bgmSource);
-	populateComboBox(m_overlaySourceCombo, overlayItems, cfg.overlaySource);
+
+	if (m_clipTransitionCombo) {
+		const QSignalBlocker b(m_clipTransitionCombo);
+		const QString normMode = AiClipMixer::normalizeClipTransitionMode(cfg.clipTransition, false);
+		const int idx = m_clipTransitionCombo->findData(normMode);
+		m_clipTransitionCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+	}
+
+	if (m_returnTransitionCombo) {
+		const QSignalBlocker b(m_returnTransitionCombo);
+		m_returnTransitionCombo->clear();
+		m_returnTransitionCombo->addItem(
+			QString::fromUtf8(AiClipMixer::kKeepTransitionLabel),
+			QStringLiteral("keep"));
+
+		obs_frontend_source_list transitions = {};
+		obs_frontend_get_transitions(&transitions);
+		for (size_t i = 0; i < transitions.sources.num; ++i) {
+			obs_source_t *tr = transitions.sources.array[i];
+			const char *name = tr ? obs_source_get_name(tr) : nullptr;
+			const char *id = tr ? obs_source_get_id(tr) : nullptr;
+			if (name && name[0] != '\0') {
+				const QString qId = id ? QString::fromUtf8(id) : QString();
+				const bool isFixed = (qId == QStringLiteral("cut_transition") ||
+						      qId == QStringLiteral("obs_stinger_transition"));
+				m_returnTransitionCombo->addItem(
+					QString::fromUtf8(name),
+					isFixed ? QStringLiteral("fixed") : QStringLiteral("timed"));
+			}
+		}
+		obs_frontend_source_list_free(&transitions);
+
+		const int selIdx = m_returnTransitionCombo->findText(cfg.returnTransition);
+		m_returnTransitionCombo->setCurrentIndex(selIdx >= 0 ? selIdx : 0);
+	}
 
 	if (m_clipTransitionMsSpin) {
 		const QSignalBlocker b(m_clipTransitionMsSpin);
-		m_clipTransitionMsSpin->setValue(cfg.clipTransitionMs);
+		m_clipTransitionMsSpin->setValue(std::max(50, cfg.clipTransitionMs));
 	}
 	if (m_returnTransitionMsSpin) {
 		const QSignalBlocker b(m_returnTransitionMsSpin);
-		m_returnTransitionMsSpin->setValue(cfg.returnTransitionMs);
+		m_returnTransitionMsSpin->setValue(std::max(50, cfg.returnTransitionMs));
+	}
+	if (m_activateDelaySpin) {
+		const QSignalBlocker b(m_activateDelaySpin);
+		m_activateDelaySpin->setValue(cfg.activateDelayMs);
+	}
+	if (m_bottomOptionsToggleBtn && m_bottomOptionsPanel) {
+		const QSignalBlocker b(m_bottomOptionsToggleBtn);
+		m_bottomOptionsToggleBtn->setChecked(cfg.bottomOptionsExpanded);
+		m_bottomOptionsPanel->setVisible(cfg.bottomOptionsExpanded);
 	}
 	if (m_totalLoopCombo) {
 		const QSignalBlocker b(m_totalLoopCombo);
@@ -1363,11 +1621,9 @@ void LiveSuiteDockWidget::refreshLists()
 		const QSignalBlocker b(m_fullMuteCheckBox);
 		m_fullMuteCheckBox->setChecked(cfg.fullMute);
 	}
-	if (m_showOverlayCheckBox) {
-		const QSignalBlocker b(m_showOverlayCheckBox);
-		m_showOverlayCheckBox->setChecked(cfg.showOverlay);
-	}
 
+	updateTransitionSpinBoxStates();
+	updateBottomOptionsToggleText();
 	syncConfigFromUi(false);
 	updateMonitoringDeviceLabel();
 	updateModeHintLabel();
@@ -1523,33 +1779,44 @@ void LiveSuiteDockWidget::rebuildPlaylistTable()
 
 	for (int i = 0; i < m_rows.size(); ++i) {
 		const RuntimeRow &r = m_rows[i];
+		const Qt::ItemFlags baseCellFlags =
+			Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsDragEnabled;
 
 		auto *stItem = new QTableWidgetItem();
-		stItem->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+		stItem->setFlags(baseCellFlags | Qt::ItemIsUserCheckable);
 		stItem->setCheckState(r.data.enabled ? Qt::Checked : Qt::Unchecked);
 		stItem->setTextAlignment(Qt::AlignCenter);
 
 		auto *idxItem = new QTableWidgetItem(
 			QStringLiteral("%1").arg(i + 1, 2, 10, QLatin1Char('0')));
+		idxItem->setFlags(baseCellFlags);
 		idxItem->setTextAlignment(Qt::AlignCenter);
 
 		auto *titleItem = new QTableWidgetItem(r.data.title);
+		titleItem->setFlags(baseCellFlags);
 		titleItem->setToolTip(QDir::toNativeSeparators(r.data.filePath));
 
 		auto *durItem = new QTableWidgetItem(formatMsShort(r.data.durationMs));
+		durItem->setFlags(baseCellFlags);
 		durItem->setTextAlignment(Qt::AlignCenter);
 
 		auto *repItem = new QTableWidgetItem(QString::number(r.data.repeatCount));
+		repItem->setFlags(baseCellFlags);
 		repItem->setTextAlignment(Qt::AlignCenter);
 
-		const QString trText = r.data.transition.isEmpty()
-					       ? QStringLiteral("기본")
-					       : r.data.transition;
+		QString trText = QStringLiteral("기본");
+		if (!r.data.transition.isEmpty()) {
+			trText = AiClipMixer::isCutClipTransition(r.data.transition)
+					 ? QStringLiteral("컷")
+					 : QStringLiteral("페이드");
+		}
 		auto *trItem = new QTableWidgetItem(trText);
+		trItem->setFlags(baseCellFlags);
 		trItem->setTextAlignment(Qt::AlignCenter);
 
 		const int64_t totalMs = r.data.durationMs * std::max(1, r.data.repeatCount);
 		auto *totItem = new QTableWidgetItem(formatMsShort(totalMs));
+		totItem->setFlags(baseCellFlags);
 		totItem->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
 
 		m_playlistTable->setItem(i, kColStatus, stItem);
@@ -1915,6 +2182,218 @@ void LiveSuiteDockWidget::onDeletePlaylistClicked()
 	loadPlaylistsFromConfig();
 }
 
+void LiveSuiteDockWidget::onExportPlaylistsClicked()
+{
+	if (!m_aiClipMixer) {
+		return;
+	}
+	saveCurrentPlaylistToConfig(true);
+	const AiClipConfig &cfg = m_aiClipMixer->config();
+
+	QJsonArray plArr;
+	for (const PlaylistData &pl : cfg.playlists) {
+		QJsonObject plObj;
+		plObj.insert(QStringLiteral("name"), pl.name);
+		QJsonArray itemsArr;
+		for (const PlaylistItemData &item : pl.items) {
+			QJsonObject io;
+			io.insert(QStringLiteral("title"), item.title);
+			io.insert(QStringLiteral("path"), item.filePath);
+			io.insert(QStringLiteral("duration_ms"), static_cast<double>(item.durationMs));
+			io.insert(QStringLiteral("repeat_count"), item.repeatCount);
+			io.insert(QStringLiteral("transition"),
+				  AiClipMixer::normalizeClipTransitionMode(item.transition, true));
+			io.insert(QStringLiteral("gain_db"), item.gainDb);
+			io.insert(QStringLiteral("enabled"), item.enabled);
+			itemsArr.append(io);
+		}
+		plObj.insert(QStringLiteral("items"), itemsArr);
+		plArr.append(plObj);
+	}
+
+	QJsonObject root;
+	root.insert(QStringLiteral("format"), QStringLiteral("mediatap-playlists-v1"));
+	root.insert(QStringLiteral("exported_at"),
+		    QDateTime::currentDateTime().toString(Qt::ISODate));
+	root.insert(QStringLiteral("active_playlist"), cfg.activePlaylist);
+	root.insert(QStringLiteral("playlists"), plArr);
+
+	const QString startDir = !cfg.clipFolder.isEmpty() ? cfg.clipFolder : QDir::homePath();
+	const QString defaultFile =
+		QDir(startDir).filePath(QStringLiteral("mediatap-playlists-backup.json"));
+	const QString savePath = QFileDialog::getSaveFileName(
+		this, QStringLiteral("플레이리스트 백업 내보내기"), defaultFile,
+		QStringLiteral("JSON Backup (*.json)"));
+	if (savePath.isEmpty()) {
+		return;
+	}
+
+	QFile outFile(savePath);
+	if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+		QMessageBox::warning(this, QStringLiteral("백업 내보내기 실패"),
+				     QStringLiteral("파일을 저장할 수 없습니다:\n%1").arg(savePath));
+		return;
+	}
+	const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
+	const bool ok = (outFile.write(bytes) == bytes.size());
+	outFile.close();
+
+	if (ok) {
+		QMessageBox::information(
+			this, QStringLiteral("백업 내보내기 완료"),
+			QStringLiteral("플레이리스트 %1개를 저장했습니다:\n%2")
+				.arg(cfg.playlists.size())
+				.arg(QDir::toNativeSeparators(savePath)));
+	}
+}
+
+void LiveSuiteDockWidget::onImportPlaylistsClicked()
+{
+	if (!m_aiClipMixer || m_aiClipMixer->isActive()) {
+		return;
+	}
+
+	const QString startDir = !m_aiClipMixer->config().clipFolder.isEmpty()
+					 ? m_aiClipMixer->config().clipFolder
+					 : QDir::homePath();
+	const QString openPath = QFileDialog::getOpenFileName(
+		this, QStringLiteral("플레이리스트 백업 불러오기"), startDir,
+		QStringLiteral("JSON Files (*.json)"));
+	if (openPath.isEmpty()) {
+		return;
+	}
+
+	QFile inFile(openPath);
+	if (!inFile.open(QIODevice::ReadOnly)) {
+		QMessageBox::warning(this, QStringLiteral("백업 불러오기 실패"),
+				     QStringLiteral("파일을 열 수 없습니다:\n%1").arg(openPath));
+		return;
+	}
+
+	QJsonParseError err;
+	const QJsonDocument doc = QJsonDocument::fromJson(inFile.readAll(), &err);
+	inFile.close();
+	if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+		QMessageBox::warning(this, QStringLiteral("백업 불러오기 실패"),
+				     QStringLiteral("올바른 JSON 형식이 아닙니다:\n%1").arg(err.errorString()));
+		return;
+	}
+
+	const QJsonObject root = doc.object();
+	QJsonArray plArr;
+	if (root.value(QStringLiteral("playlists")).isArray()) {
+		plArr = root.value(QStringLiteral("playlists")).toArray();
+	} else if (root.value(QStringLiteral("presets")).isObject()) {
+		const QJsonObject presetsObj = root.value(QStringLiteral("presets")).toObject();
+		const QString activeKey = root.value(QStringLiteral("active_preset")).toString();
+		const QJsonObject entry = (!activeKey.isEmpty() && presetsObj.contains(activeKey))
+						  ? presetsObj.value(activeKey).toObject()
+						  : (presetsObj.isEmpty()
+							     ? QJsonObject()
+							     : presetsObj.begin().value().toObject());
+		plArr = entry.value(QStringLiteral("ai_clip")).toObject()
+				.value(QStringLiteral("playlists")).toArray();
+	} else if (root.value(QStringLiteral("ai_clip")).isObject()) {
+		plArr = root.value(QStringLiteral("ai_clip")).toObject()
+				.value(QStringLiteral("playlists")).toArray();
+	}
+
+	QList<PlaylistData> imported;
+	for (const QJsonValue &plVal : plArr) {
+		const QJsonObject plObj = plVal.toObject();
+		PlaylistData pl;
+		pl.name = plObj.value(QStringLiteral("name")).toString().trimmed();
+		if (pl.name.isEmpty()) {
+			continue;
+		}
+		const QJsonArray itemsArr = plObj.value(QStringLiteral("items")).toArray();
+		for (const QJsonValue &itemVal : itemsArr) {
+			const QJsonObject io = itemVal.toObject();
+			PlaylistItemData item;
+			item.filePath = io.value(QStringLiteral("path")).toString().trimmed();
+			if (item.filePath.isEmpty()) {
+				continue;
+			}
+			item.title = io.value(QStringLiteral("title")).toString().trimmed();
+			if (item.title.isEmpty()) {
+				item.title = QFileInfo(item.filePath).completeBaseName();
+			}
+			item.durationMs = static_cast<int64_t>(
+				io.value(QStringLiteral("duration_ms")).toDouble(0.0));
+			if (item.durationMs <= 0 && QFileInfo::exists(item.filePath)) {
+				item.durationMs = probeMediaDurationMs(item.filePath);
+			}
+			item.repeatCount = std::max(1, io.value(QStringLiteral("repeat_count")).toInt(1));
+			item.transition = AiClipMixer::normalizeClipTransitionMode(
+				io.value(QStringLiteral("transition")).toString(), true);
+			item.gainDb = std::clamp(io.value(QStringLiteral("gain_db")).toDouble(0.0), -24.0, 12.0);
+			item.enabled = io.value(QStringLiteral("enabled")).toBool(true);
+			pl.items.append(item);
+		}
+		imported.append(pl);
+	}
+
+	if (imported.isEmpty()) {
+		QMessageBox::warning(this, QStringLiteral("백업 불러오기"),
+				     QStringLiteral("선택한 파일에서 플레이리스트 데이터를 찾을 수 없습니다."));
+		return;
+	}
+
+	QMessageBox msgBox(this);
+	msgBox.setWindowTitle(QStringLiteral("플레이리스트 백업 불러오기"));
+	msgBox.setText(QStringLiteral("백업 파일에서 플레이리스트 %1개를 확인했습니다.\n어떻게 반영할까요?")
+			       .arg(imported.size()));
+	QPushButton *mergeBtn = msgBox.addButton(QStringLiteral("기존 목록에 병합(추가)"), QMessageBox::AcceptRole);
+	QPushButton *replaceBtn = msgBox.addButton(QStringLiteral("전체 덮어쓰기"), QMessageBox::DestructiveRole);
+	QPushButton *cancelBtn = msgBox.addButton(QMessageBox::Cancel);
+	msgBox.setDefaultButton(mergeBtn);
+	msgBox.exec();
+
+	if (msgBox.clickedButton() == cancelBtn || !msgBox.clickedButton()) {
+		return;
+	}
+
+	saveCurrentPlaylistToConfig(false);
+	AiClipConfig cfg = m_aiClipMixer->config();
+
+	if (msgBox.clickedButton() == replaceBtn) {
+		cfg.playlists = imported;
+		cfg.activePlaylist = imported.first().name;
+	} else {
+		auto nameExists = [&cfg](const QString &candidate) {
+			for (const PlaylistData &existing : cfg.playlists) {
+				if (existing.name == candidate) {
+					return true;
+				}
+			}
+			return false;
+		};
+
+		QString firstImportedName;
+		for (PlaylistData pl : imported) {
+			QString uniqueName = pl.name;
+			int suffix = 1;
+			while (nameExists(uniqueName)) {
+				uniqueName = (suffix == 1)
+						     ? QStringLiteral("%1 (가져옴)").arg(pl.name)
+						     : QStringLiteral("%1 (가져옴 %2)").arg(pl.name).arg(suffix);
+				++suffix;
+			}
+			pl.name = uniqueName;
+			if (firstImportedName.isEmpty()) {
+				firstImportedName = pl.name;
+			}
+			cfg.playlists.append(pl);
+		}
+		if (!firstImportedName.isEmpty()) {
+			cfg.activePlaylist = firstImportedName;
+		}
+	}
+
+	m_aiClipMixer->setConfig(cfg, true);
+	loadPlaylistsFromConfig();
+}
+
 void LiveSuiteDockWidget::appendVideoFiles(const QStringList &filePaths)
 {
 	if (filePaths.isEmpty()) {
@@ -2016,6 +2495,53 @@ void LiveSuiteDockWidget::onDeleteClipClicked()
 	}
 }
 
+void LiveSuiteDockWidget::movePlaylistRow(int fromRow, int targetRow)
+{
+	if (!m_playlistTable || fromRow < 0 || fromRow >= m_rows.size()) {
+		return;
+	}
+	int insertAt = std::clamp(targetRow, 0, static_cast<int>(m_rows.size()));
+	if (insertAt > fromRow) {
+		--insertAt;
+	}
+	if (insertAt == fromRow) {
+		return;
+	}
+	m_rows.move(fromRow, insertAt);
+	saveCurrentPlaylistToConfig(true);
+	rebuildPlaylistTable();
+	m_playlistTable->selectRow(insertAt);
+}
+
+void LiveSuiteDockWidget::openClipFileLocation(int row)
+{
+	if (row < 0 || row >= m_rows.size()) {
+		return;
+	}
+	const QString filePath = m_rows[row].data.filePath;
+	if (filePath.isEmpty()) {
+		return;
+	}
+	const QFileInfo fi(filePath);
+#ifdef _WIN32
+	if (fi.exists()) {
+		QProcess::startDetached(
+			QStringLiteral("explorer.exe"),
+			{QStringLiteral("/select,") + QDir::toNativeSeparators(fi.absoluteFilePath())});
+		return;
+	}
+	if (fi.dir().exists()) {
+		QProcess::startDetached(
+			QStringLiteral("explorer.exe"),
+			{QDir::toNativeSeparators(fi.dir().absolutePath())});
+		return;
+	}
+#endif
+	QMessageBox::warning(this, QStringLiteral("파일 위치 열기"),
+			     QStringLiteral("해당 파일 또는 폴더가 존재하지 않습니다:\n%1")
+				     .arg(QDir::toNativeSeparators(filePath)));
+}
+
 void LiveSuiteDockWidget::onMoveUpClicked()
 {
 	if (!m_playlistTable) {
@@ -2084,13 +2610,11 @@ void LiveSuiteDockWidget::onEditClipClicked()
 
 	auto *trCombo = new QComboBox(&dlg);
 	trCombo->addItem(QStringLiteral("기본 전환 사용"), QString());
-	if (m_clipTransitionCombo) {
-		for (int i = 0; i < m_clipTransitionCombo->count(); ++i) {
-			const QString t = m_clipTransitionCombo->itemText(i);
-			trCombo->addItem(t, t);
-		}
-	}
-	const int trIdx = trCombo->findData(m_rows[row].data.transition);
+	trCombo->addItem(QStringLiteral("페이드 (디졸브)"), QStringLiteral("fade"));
+	trCombo->addItem(QStringLiteral("컷 (즉시 전환)"), QStringLiteral("cut"));
+	const QString normOverride =
+		AiClipMixer::normalizeClipTransitionMode(m_rows[row].data.transition, true);
+	const int trIdx = trCombo->findData(normOverride);
 	if (trIdx >= 0) {
 		trCombo->setCurrentIndex(trIdx);
 	}
@@ -2173,7 +2697,7 @@ void LiveSuiteDockWidget::onTableItemChanged(QTableWidgetItem *item)
 
 void LiveSuiteDockWidget::onTableCellDoubleClicked(int row, int column)
 {
-	if (row < 0 || row >= m_rows.size()) {
+	if (row < 0 || row >= m_rows.size() || !m_aiClipMixer) {
 		return;
 	}
 	if (column == kColStatus) {
@@ -2183,9 +2707,102 @@ void LiveSuiteDockWidget::onTableCellDoubleClicked(int row, int column)
 		onEditClipClicked();
 		return;
 	}
-	if (m_aiClipMixer && !m_aiClipMixer->isActive() && isRowPlayable(row)) {
-		startPlaybackAtRow(row);
+	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
+	if ((st == AiClipMixer::PlayState::IDLE ||
+	     st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
+	     st == AiClipMixer::PlayState::STANDBY) &&
+	    isRowPlayable(row)) {
+		cuePreviewAtRow(row);
 	}
+}
+
+void LiveSuiteDockWidget::onTableContextMenuRequested(const QPoint &pos)
+{
+	if (!m_playlistTable || !m_aiClipMixer || m_shuttingDown) {
+		return;
+	}
+
+	const int row = m_playlistTable->rowAt(pos.y());
+	QMenu menu(this);
+
+	if (row >= 0 && row < m_rows.size()) {
+		m_playlistTable->selectRow(row);
+
+		const AiClipMixer::PlayState st = m_aiClipMixer->playState();
+		const bool playable = isRowPlayable(row);
+		const bool hasReturnScene =
+			m_returnSceneCombo && !m_returnSceneCombo->currentText().isEmpty();
+		const bool canCuePvw =
+			playable &&
+			(st == AiClipMixer::PlayState::IDLE ||
+			 st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
+			 st == AiClipMixer::PlayState::STANDBY);
+		const bool isCurrentActiveRow =
+			m_aiClipMixer->isActive() && m_rows[row].itemId == m_playingItemId;
+
+		QAction *actPreview = menu.addAction(QStringLiteral("프리뷰 대기 (PVW 첫 프레임)"));
+		actPreview->setEnabled(canCuePvw);
+		connect(actPreview, &QAction::triggered, this, [this, row]() {
+			cuePreviewAtRow(row);
+		});
+
+		const bool isLivePlaying =
+			(st == AiClipMixer::PlayState::STARTING ||
+			 st == AiClipMixer::PlayState::PLAYING ||
+			 st == AiClipMixer::PlayState::CROSSFADING);
+		QAction *actPlayNow = menu.addAction(
+			isLivePlaying ? QStringLiteral("▶ 이 영상으로 즉시 전환")
+				      : QStringLiteral("▶ 바로 송출 (ON AIR)"));
+		actPlayNow->setEnabled(
+			playable && hasReturnScene && st != AiClipMixer::PlayState::RETURNING);
+		connect(actPlayNow, &QAction::triggered, this, [this, row, st, isLivePlaying]() {
+			if (!m_aiClipMixer || !isRowPlayable(row)) {
+				return;
+			}
+			if (isLivePlaying) {
+				m_currentClipRepeatIndex = 1;
+				m_completedItemIds.remove(m_rows[row].itemId);
+				m_aiClipMixer->JumpToClip(buildClipInfoForRow(row));
+			} else if ((st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
+				    st == AiClipMixer::PlayState::STANDBY) &&
+				   m_rows[row].itemId == m_playingItemId) {
+				syncConfigFromUi(false);
+				m_aiClipMixer->PlayFromStandby();
+			} else {
+				if (st == AiClipMixer::PlayState::PREVIEW_STANDBY) {
+					m_aiClipMixer->CancelPreviewStandby();
+				}
+				startPlaybackAtRow(row);
+			}
+		});
+
+		menu.addSeparator();
+
+		QAction *actEdit = menu.addAction(QStringLiteral("클립 편집..."));
+		connect(actEdit, &QAction::triggered, this, &LiveSuiteDockWidget::onEditClipClicked);
+
+		QAction *actDup = menu.addAction(QStringLiteral("복제"));
+		connect(actDup, &QAction::triggered, this, &LiveSuiteDockWidget::onDuplicateClipClicked);
+
+		QAction *actLocate = menu.addAction(QStringLiteral("탐색기에서 파일 위치 열기"));
+		actLocate->setEnabled(!m_rows[row].data.filePath.isEmpty());
+		connect(actLocate, &QAction::triggered, this, [this, row]() {
+			openClipFileLocation(row);
+		});
+
+		menu.addSeparator();
+
+		QAction *actDelete = menu.addAction(QStringLiteral("삭제"));
+		actDelete->setEnabled(!isCurrentActiveRow);
+		connect(actDelete, &QAction::triggered, this, &LiveSuiteDockWidget::onDeleteClipClicked);
+	} else {
+		menu.addAction(QStringLiteral("영상 파일 추가..."),
+			       this, &LiveSuiteDockWidget::onAddFilesClicked);
+		menu.addAction(QStringLiteral("폴더 전체 불러오기..."),
+			       this, &LiveSuiteDockWidget::onAddFolderClicked);
+	}
+
+	menu.exec(m_playlistTable->viewport()->mapToGlobal(pos));
 }
 
 int LiveSuiteDockWidget::findRowById(const QString &itemId) const
@@ -2366,9 +2983,9 @@ void LiveSuiteDockWidget::onPlayClicked()
 	}
 }
 
-void LiveSuiteDockWidget::onStandbyCueClicked()
+void LiveSuiteDockWidget::cuePreviewAtRow(int row)
 {
-	if (!m_aiClipMixer) {
+	if (!m_aiClipMixer || !isRowPlayable(row)) {
 		return;
 	}
 
@@ -2379,15 +2996,14 @@ void LiveSuiteDockWidget::onStandbyCueClicked()
 		return;
 	}
 
-	const int row = targetStartRow();
-	if (!isRowPlayable(row)) {
-		return;
-	}
-
 	syncConfigFromUi(false);
 	if (m_aiClipMixer->CuePreview(
 		    m_rows[row].data.filePath.toUtf8().toStdString(),
 		    m_rows[row].data.gainDb)) {
+		if (m_playlistTable && m_playlistTable->currentRow() != row) {
+			const QSignalBlocker b(m_playlistTable);
+			m_playlistTable->selectRow(row);
+		}
 		// Sync auto-detected returnScene into combo if it was previously empty
 		if (m_returnSceneCombo &&
 		    !m_aiClipMixer->config().returnScene.isEmpty() &&
@@ -2406,6 +3022,37 @@ void LiveSuiteDockWidget::onStandbyCueClicked()
 		updateRuntimeTotals();
 		updateTransportState();
 	}
+}
+
+void LiveSuiteDockWidget::onStandbyCueClicked()
+{
+	if (!m_aiClipMixer) {
+		return;
+	}
+
+	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
+	if (st != AiClipMixer::PlayState::IDLE &&
+	    st != AiClipMixer::PlayState::PREVIEW_STANDBY &&
+	    st != AiClipMixer::PlayState::STANDBY) {
+		return;
+	}
+
+	const int row = targetStartRow();
+
+	// If in PREVIEW_STANDBY and OBS Preview drifted to another scene, 1-click restores Preview in 0ms
+	if (st == AiClipMixer::PlayState::PREVIEW_STANDBY &&
+	    !m_aiClipMixer->isPublicPlayoutSceneInPreview()) {
+		if (row < 0 || !isRowPlayable(row) || m_rows[row].itemId == m_playingItemId) {
+			m_aiClipMixer->restorePreviewScene();
+			updateTransportState();
+			return;
+		}
+	}
+
+	if (!isRowPlayable(row)) {
+		return;
+	}
+	cuePreviewAtRow(row);
 }
 
 void LiveSuiteDockWidget::onPauseResumeClicked()
@@ -2496,14 +3143,6 @@ void LiveSuiteDockWidget::onEmergencyRecoverClicked()
 	}
 }
 
-void LiveSuiteDockWidget::onSmartLoupeToggled()
-{
-	m_smartLoupeActive = !m_smartLoupeActive;
-	if (m_smartLoupeButton) {
-		m_smartLoupeButton->setChecked(m_smartLoupeActive);
-	}
-}
-
 void LiveSuiteDockWidget::onReturnAfterCurrentToggled(bool checked)
 {
 	if (m_aiClipMixer) {
@@ -2526,8 +3165,9 @@ void LiveSuiteDockWidget::syncConfigFromUi(bool save)
 	if (m_returnSceneCombo && !m_returnSceneCombo->currentText().isEmpty()) {
 		cfg.returnScene = m_returnSceneCombo->currentText();
 	}
-	if (m_clipTransitionCombo && !m_clipTransitionCombo->currentText().isEmpty()) {
-		cfg.clipTransition = m_clipTransitionCombo->currentText();
+	if (m_clipTransitionCombo) {
+		const QString clipMode = m_clipTransitionCombo->currentData().toString();
+		cfg.clipTransition = clipMode.isEmpty() ? QStringLiteral("fade") : clipMode;
 	}
 	if (m_clipTransitionMsSpin) {
 		cfg.clipTransitionMs = m_clipTransitionMsSpin->value();
@@ -2538,6 +3178,12 @@ void LiveSuiteDockWidget::syncConfigFromUi(bool save)
 	if (m_returnTransitionMsSpin) {
 		cfg.returnTransitionMs = m_returnTransitionMsSpin->value();
 	}
+	if (m_activateDelaySpin) {
+		cfg.activateDelayMs = m_activateDelaySpin->value();
+	}
+	if (m_bottomOptionsToggleBtn) {
+		cfg.bottomOptionsExpanded = m_bottomOptionsToggleBtn->isChecked();
+	}
 	if (m_endActionCombo) {
 		cfg.endAction = m_endActionCombo->currentData().toString();
 	}
@@ -2546,9 +3192,6 @@ void LiveSuiteDockWidget::syncConfigFromUi(bool save)
 	}
 	if (m_bgmSourceCombo && !m_bgmSourceCombo->currentText().isEmpty()) {
 		cfg.bgmSource = m_bgmSourceCombo->currentText();
-	}
-	if (m_overlaySourceCombo && !m_overlaySourceCombo->currentText().isEmpty()) {
-		cfg.overlaySource = m_overlaySourceCombo->currentText();
 	}
 	if (m_mediaAudioModeCombo) {
 		const QString modeData = m_mediaAudioModeCombo->currentData().toString();
@@ -2560,7 +3203,6 @@ void LiveSuiteDockWidget::syncConfigFromUi(bool save)
 		cfg.mediaVolumeDb = static_cast<double>(m_mediaVolumeSlider->value()) / 10.0;
 	}
 	cfg.fullMute = m_fullMuteCheckBox ? m_fullMuteCheckBox->isChecked() : true;
-	cfg.showOverlay = m_showOverlayCheckBox ? m_showOverlayCheckBox->isChecked() : true;
 
 	m_aiClipMixer->setConfig(cfg, save);
 }
@@ -2570,14 +3212,55 @@ void LiveSuiteDockWidget::onConfigChanged()
 	if (m_shuttingDown || !m_aiClipMixer) {
 		return;
 	}
+	updateTransitionSpinBoxStates();
+	updateBottomOptionsToggleText();
 	syncConfigFromUi(true);
-	if (m_aiClipMixer->isActive()) {
-		m_aiClipMixer->applyOverlayVisibility();
-	}
 	updateModeHintLabel();
 	updateRowVisuals();
 	updateNextClipLabel();
 	updateTransportState();
+}
+
+void LiveSuiteDockWidget::updateTransitionSpinBoxStates()
+{
+	if (m_clipTransitionMsSpin && m_clipTransitionCombo) {
+		const QString clipMode = m_clipTransitionCombo->currentData().toString();
+		m_clipTransitionMsSpin->setEnabled(!AiClipMixer::isCutClipTransition(clipMode));
+	}
+	if (m_returnTransitionMsSpin && m_returnTransitionCombo) {
+		const bool holdLast =
+			m_endActionCombo &&
+			m_endActionCombo->currentData().toString() == QStringLiteral("hold_last_frame");
+		m_returnTransitionCombo->setEnabled(!holdLast);
+		const QString retKind = m_returnTransitionCombo->currentData().toString();
+		m_returnTransitionMsSpin->setEnabled(!holdLast && retKind == QStringLiteral("timed"));
+	}
+}
+
+void LiveSuiteDockWidget::updateBottomOptionsToggleText()
+{
+	if (!m_bottomOptionsToggleBtn) {
+		return;
+	}
+	if (m_bottomOptionsToggleBtn->isChecked()) {
+		m_bottomOptionsToggleBtn->setText(QStringLiteral("▼ 반복 / 전환 옵션"));
+		return;
+	}
+	const int loopCount = m_totalLoopCombo ? m_totalLoopCombo->currentData().toInt() : 1;
+	const QString loopText = (loopCount == 0)
+					 ? QStringLiteral("무한 반복")
+					 : QStringLiteral("%1회").arg(loopCount);
+	const bool isCut = m_clipTransitionCombo &&
+			   AiClipMixer::isCutClipTransition(
+				   m_clipTransitionCombo->currentData().toString());
+	const int clipMs = m_clipTransitionMsSpin ? m_clipTransitionMsSpin->value() : 400;
+	const QString trText = isCut ? QStringLiteral("컷")
+				     : QStringLiteral("페이드 %1ms").arg(clipMs);
+	const QString endText = m_endActionCombo ? m_endActionCombo->currentText()
+						 : QStringLiteral("복귀 씬");
+	m_bottomOptionsToggleBtn->setText(
+		QStringLiteral("▶ 반복 / 전환 옵션  [%1 · %2 · %3]")
+			.arg(loopText, trText, endText));
 }
 
 void LiveSuiteDockWidget::updateMediaVolumeLabel(double db)
@@ -2599,20 +3282,24 @@ void LiveSuiteDockWidget::updateModeHintLabel()
 	}
 	const QString returnScene = m_returnSceneCombo ? m_returnSceneCombo->currentText() : QString();
 	if (returnScene.isEmpty()) {
-		m_modeHintLabel->setText(QStringLiteral("안내: [⚙ 설정]에서 복귀 씬을 선택해 주세요."));
+		m_modeHintLabel->setText(QStringLiteral("안내: 위에서 복귀 씬을 선택해 주세요."));
 		m_modeHintLabel->setStyleSheet(QStringLiteral("color: #EF9A9A; font-size: 11px;"));
 		return;
 	}
-	const ClipTransitionInfo trInfo = m_aiClipMixer->inspectClipTransition();
-	if (trInfo.exists && trInfo.isFadeLike) {
+	const AiClipConfig &cfg = m_aiClipMixer->config();
+	const QString delaySuffix = cfg.activateDelayMs > 0
+					    ? QStringLiteral(" · 스팅거 지연 %1ms").arg(cfg.activateDelayMs)
+					    : QString();
+	if (AiClipMixer::isCutClipTransition(cfg.clipTransition) || cfg.clipTransitionMs <= 0) {
 		m_modeHintLabel->setText(
-			QStringLiteral("내부 A/B 덱 '%1' (%2ms) 활성 — 짧은 클립(<2초)은 컷 폴백")
-				.arg(trInfo.name)
-				.arg(m_aiClipMixer->config().clipTransitionMs));
-		m_modeHintLabel->setStyleSheet(QStringLiteral("color: #69F0AE; font-size: 11px;"));
+			QStringLiteral("내부 A/B 덱: 클립 간 '컷 (즉시 전환)' 활성%1").arg(delaySuffix));
+		m_modeHintLabel->setStyleSheet(QStringLiteral("color: #81D4FA; font-size: 11px;"));
 	} else {
-		m_modeHintLabel->setText(QStringLiteral("내부 A/B 덱 대기 중 (현재 OBS 전환 사용)"));
-		m_modeHintLabel->setStyleSheet(QStringLiteral("color: #FFB74D; font-size: 11px;"));
+		m_modeHintLabel->setText(
+			QStringLiteral("내부 A/B 덱: 클립 간 '페이드 (%1ms)' 활성 — 짧은 클립(<2초)은 컷 폴백%2")
+				.arg(cfg.clipTransitionMs)
+				.arg(delaySuffix));
+		m_modeHintLabel->setStyleSheet(QStringLiteral("color: #69F0AE; font-size: 11px;"));
 	}
 }
 
@@ -2633,6 +3320,7 @@ void LiveSuiteDockWidget::updateTransportState()
 	if (m_playlistCombo) m_playlistCombo->setEnabled(isIdle);
 	if (m_newPlaylistBtn) m_newPlaylistBtn->setEnabled(isIdle);
 	if (m_delPlaylistBtn) m_delPlaylistBtn->setEnabled(isIdle);
+	if (m_importPlaylistsBtn) m_importPlaylistsBtn->setEnabled(isIdle);
 	if (m_deleteClipButton) m_deleteClipButton->setEnabled(hasSelection);
 	if (m_moveUpButton) m_moveUpButton->setEnabled(hasSelection && m_playlistTable->currentRow() > 0);
 	if (m_moveDownButton) m_moveDownButton->setEnabled(hasSelection && m_playlistTable->currentRow() < m_rows.size() - 1);
@@ -2657,9 +3345,34 @@ void LiveSuiteDockWidget::updateTransportState()
 	}
 
 	if (st == AiClipMixer::PlayState::PREVIEW_STANDBY) {
-		m_standbyCueButton->setEnabled(hasEnabledRows);
-		m_standbyCueButton->setText(QStringLiteral("프리뷰 교체"));
-		m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryPreviewActiveStyle));
+		const bool inPvw = m_aiClipMixer->isPublicPlayoutSceneInPreview();
+		if (m_onAirBadge) {
+			if (inPvw) {
+				m_onAirBadge->setText(QStringLiteral("● PVW 대기"));
+				m_onAirBadge->setStyleSheet(QString::fromUtf8(kBadgePreviewStyle));
+				m_onAirBadge->setToolTip(
+					QStringLiteral("스튜디오 모드 프리뷰(PVW) 창에 영상 첫 프레임이 대기 중입니다"));
+			} else {
+				m_onAirBadge->setText(QStringLiteral("⚠ PVW 이탈"));
+				m_onAirBadge->setStyleSheet(QString::fromUtf8(kBadgePreviewDriftStyle));
+				m_onAirBadge->setToolTip(
+					QStringLiteral("OBS 프리뷰 창이 다른 장면으로 바뀌었거나 스튜디오 모드가 꺼졌습니다.\n"
+						       "스트림덱 전환 전 [프리뷰 복구]를 눌러 영상 씬을 프리뷰 창에 다시 올려주세요."));
+			}
+		}
+
+		m_standbyCueButton->setEnabled(hasEnabledRows || !inPvw);
+		if (!inPvw) {
+			m_standbyCueButton->setText(QStringLiteral("프리뷰 복구"));
+			m_standbyCueButton->setToolTip(
+				QStringLiteral("클릭하면 '[MediaTap] 영상 플레이어' 씬을 OBS 스튜디오 모드 프리뷰(PVW) 창으로 즉시 복구합니다"));
+			m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryPreviewDriftStyle));
+		} else {
+			m_standbyCueButton->setText(QStringLiteral("프리뷰 교체"));
+			m_standbyCueButton->setToolTip(
+				QStringLiteral("라이브 카메라를 유지한 채 선택한 다른 영상을 프리뷰(PVW) 창에 첫 프레임 정지 상태로 교체합니다"));
+			m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryPreviewActiveStyle));
+		}
 		m_videoCueButton->setEnabled(true);
 		m_videoCueButton->setText(QStringLiteral("▶ 송출 전환"));
 		m_videoCueButton->setToolTip(
@@ -2730,8 +3443,14 @@ void LiveSuiteDockWidget::updateTransportState()
 	}
 
 	// IDLE
+	if (m_onAirBadge) {
+		m_onAirBadge->setToolTip(QString());
+	}
 	m_standbyCueButton->setEnabled(hasEnabledRows);
 	m_standbyCueButton->setText(QStringLiteral("프리뷰 대기"));
+	m_standbyCueButton->setToolTip(
+		QStringLiteral("라이브 카메라를 유지한 채 선택한 영상을 프리뷰(PVW) 창에 첫 프레임 정지 상태로 준비합니다\n"
+			       "(이후 스트림덱의 스팅거/Cut/Fade 전환 버튼을 누르면 즉시 자동 재생됩니다)"));
 	m_standbyCueButton->setStyleSheet(QString::fromUtf8(kPrimaryBtnBaseStyle));
 
 	m_videoCueButton->setEnabled(ready);
@@ -2916,8 +3635,11 @@ void LiveSuiteDockWidget::onPauseStateChanged(bool paused)
 	    m_aiClipMixer->playState() != AiClipMixer::PlayState::RETURNING &&
 	    m_onAirBadge) {
 		if (m_aiClipMixer->playState() == AiClipMixer::PlayState::PREVIEW_STANDBY) {
-			m_onAirBadge->setText(QStringLiteral("● PVW 대기"));
-			m_onAirBadge->setStyleSheet(QString::fromUtf8(kBadgePreviewStyle));
+			const bool inPvw = m_aiClipMixer->isPublicPlayoutSceneInPreview();
+			m_onAirBadge->setText(inPvw ? QStringLiteral("● PVW 대기")
+						    : QStringLiteral("⚠ PVW 이탈"));
+			m_onAirBadge->setStyleSheet(QString::fromUtf8(
+				inPvw ? kBadgePreviewStyle : kBadgePreviewDriftStyle));
 		} else if (m_aiClipMixer->playState() == AiClipMixer::PlayState::STANDBY) {
 			m_onAirBadge->setText(QStringLiteral("● PGM 대기"));
 			m_onAirBadge->setStyleSheet(QString::fromUtf8(kBadgeStandbyStyle));

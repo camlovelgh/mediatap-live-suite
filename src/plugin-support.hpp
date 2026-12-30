@@ -8,7 +8,7 @@
 #endif
 
 #ifndef PLUGIN_VERSION
-#define PLUGIN_VERSION "0.5.0"
+#define PLUGIN_VERSION "1.0.0"
 #endif
 
 #define mt_log(level, format, ...) \

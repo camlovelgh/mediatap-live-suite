@@ -6,6 +6,9 @@ release/*
 !release/mediatap-live-suite-0.3.0-plugin.zip
 !release/mediatap-live-suite-0.4.0-plugin.zip
 !release/mediatap-live-suite-0.5.0-plugin.zip
+!release/mediatap-live-suite-0.5.1-plugin.zip
+!release/mediatap-live-suite-0.6.0-plugin.zip
+!release/mediatap-live-suite-1.0.0-plugin.zip
 *.user
 *.pdb
 *.log

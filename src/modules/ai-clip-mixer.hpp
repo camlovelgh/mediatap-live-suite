@@ -32,20 +32,20 @@ struct PlaylistData {
 
 struct AiClipConfig {
 	QString clipFolder;
-	QString clipTransition = QStringLiteral("[자동 페이드 400ms]");
+	QString clipTransition = QStringLiteral("fade"); // "fade" | "cut"
 	int clipTransitionMs = 400;
 	QString returnScene;
 	QString returnTransition = QStringLiteral("[현재 전환 유지]");
 	int returnTransitionMs = 500;
+	int activateDelayMs = 0; // 0..1500 ms (Stinger transition playback start delay)
+	bool bottomOptionsExpanded = true;
 	QString endAction = QStringLiteral("return_scene"); // return_scene | preview_scene | hold_last_frame
 	int playlistLoopCount = 1; // 0 = infinite, 1..N = finite
 	QString activePlaylist = QStringLiteral("기본 플레이리스트");
 	QList<PlaylistData> playlists;
 	QString bgmSource = QStringLiteral("[없음]");
-	QString overlaySource = QStringLiteral("[없음]");
 	QString mediaAudioMode = QStringLiteral("pa_and_output");
 	double mediaVolumeDb = 0.0;
-	bool showOverlay = true;
 	bool fullMute = true;
 	double duckDb = -18.0;
 	int fadeMs = 300;
@@ -57,13 +57,6 @@ struct QueuedClipInfo {
 	QString transitionOverride;
 	int transitionDurationMs = -1;
 	double gainDb = 0.0;
-};
-
-struct ClipTransitionInfo {
-	bool exists = false;
-	bool isFadeLike = false;
-	bool isAutoFade = false;
-	QString name;
 };
 
 class AiClipMixer : public QObject {
@@ -86,8 +79,10 @@ public:
 
 	static constexpr const char *kNoneAudioLabel = "[없음]";
 	static constexpr const char *kKeepTransitionLabel = "[현재 전환 유지]";
-	static constexpr const char *kAutoFadeTransitionLabel = "[자동 페이드 400ms]";
 	static constexpr const char *kPublicPlayoutSceneName = "[MediaTap] 영상 플레이어";
+
+	static QString normalizeClipTransitionMode(const QString &raw, bool allowEmpty = false);
+	static bool isCutClipTransition(const QString &modeOrName);
 
 	explicit AiClipMixer(QObject *parent = nullptr);
 	~AiClipMixer() override;
@@ -101,10 +96,10 @@ public:
 	void setQueueCallbacks(PeekNextClipCallback peekCb, CommitNextClipCallback commitCb);
 	void setReturnAfterCurrent(bool enabled);
 	bool isReturnAfterCurrent() const { return m_returnAfterCurrent; }
-	void applyOverlayVisibility();
 
-	bool isClipTransitionConfigured() const;
-	ClipTransitionInfo inspectClipTransition() const;
+	bool isPublicPlayoutSceneInPreview() const;
+	bool restorePreviewScene();
+	bool seekActiveDeck(int64_t targetMs);
 	bool getActiveDeckProgress(int64_t &outCurrentMs, int64_t &outDurationMs) const;
 	bool getActiveDeckAudioLevel(float &outPeakDb, float &outMagDb, bool &outHasAudio) const;
 	bool isActive() const { return m_playState != PlayState::IDLE; }
@@ -169,7 +164,6 @@ private:
 	static double mulToDb(float mul);
 	static bool isNoneLabel(const QString &name);
 	static bool isKeepTransitionLabel(const QString &name);
-	static bool isAutoFadeTransitionLabel(const QString &name);
 
 	int64_t msSinceLastSwitch() const;
 	bool isHardLocked() const;
@@ -191,8 +185,7 @@ private:
 	void detachVolmeter();
 	void destroyVolmeter();
 	void releaseInternalDecks();
-	void syncOverlayOnDeckScenes();
-	void clearOverlayFromDeckScenes();
+	void cancelActivateDelayTimer(bool restoreAudioIfPending);
 
 	QString resolveReadPresetPath() const;
 	bool writeJsonToFile(const QString &filePath, const QByteArray &jsonBytes) const;
@@ -238,9 +231,7 @@ private:
 	obs_scene_t *m_deckScene[2] = {nullptr, nullptr};
 	obs_source_t *m_deckSource[2] = {nullptr, nullptr};
 	obs_sceneitem_t *m_deckItem[2] = {nullptr, nullptr};
-	obs_sceneitem_t *m_overlayItem[2] = {nullptr, nullptr};
 	double m_deckGainDb[2] = {0.0, 0.0};
-	QString m_attachedOverlayName;
 
 	PlayState m_playState = PlayState::IDLE;
 	std::atomic<uint64_t> play_session_id_{0};
@@ -250,7 +241,9 @@ private:
 	bool m_activeIsB = false;
 	bool m_isPaused = false;
 	bool m_standbyHoldPending = false;
+	bool m_activateDelayPending = false;
 	bool m_returnAfterCurrent = false;
+	int64_t m_cuedSeekMs = 0;
 
 	bool next_preloaded_ = false;
 	std::string preloaded_file_path_;
@@ -274,6 +267,7 @@ private:
 	QTimer *m_fadeTimer = nullptr;
 	QTimer *m_playoutTimer = nullptr;
 	QTimer *m_returnFallbackTimer = nullptr;
+	QTimer *m_activateDelayTimer = nullptr;
 
 	FadeMode m_fadeMode = FadeMode::None;
 	bool m_audioControlled = false;
