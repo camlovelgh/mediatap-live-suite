@@ -7,6 +7,8 @@
 
 #include "modules/ai-clip-mixer.hpp"
 
+class QBoxLayout;
+class QResizeEvent;
 class QCheckBox;
 class QComboBox;
 class QLabel;
@@ -29,6 +31,9 @@ public:
 	~LiveSuiteDockWidget() override;
 
 	void shutdown();
+
+protected:
+	void resizeEvent(QResizeEvent *event) override;
 
 public slots:
 	void refreshLists();
@@ -75,6 +80,12 @@ private:
 	static QString formatMsShort(int64_t ms);
 
 	void setupUi();
+	void updateDockLayout(int width);
+	QBoxLayout *m_workspaceLayout = nullptr;
+	QBoxLayout *m_headlineLayout = nullptr;
+	QWidget *m_playlistPane = nullptr;
+	QWidget *m_operationsPane = nullptr;
+	bool m_compactLayout = false;
 	void applyDockStyleSheet();
 	void loadPlaylistsFromConfig();
 	void saveCurrentPlaylistToConfig(bool writeDisk);

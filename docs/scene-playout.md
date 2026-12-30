@@ -16,6 +16,15 @@ name. Select PA + broadcast, broadcast only, or PA only in the dock.
 Returning from PA only restores the previously assigned broadcast tracks.
 Keep PA monitoring out of any desktop-audio loopback used by the stream.
 
+## Dock layout
+
+The status and three clocks stay at the top of the dock. At 680 pixels and
+above, the playlist is on the left and transport, PA routing and the audio
+meter are on the right. At narrower widths, the controls move above the table
+and the table hides its index, transition and subtotal columns. Playlist-wide
+timing and the current clip countdown remain visible. Use the gear button
+for repeat, transition and return settings.
+
 ## Verification
 
 Build through the project's OBS 33 / Qt 6 CMake setup. The
