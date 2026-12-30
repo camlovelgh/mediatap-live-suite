@@ -10,6 +10,7 @@ inline int countSetting(obs_data_t *data,const char *key){
     auto n=obs_data_get_int(data,key);
     return obs_data_has_user_value(data,key)&&n>=0&&n<=9999?int(n):1;
 }
+bool cueScenePlayout(obs_source_t *source);
 obs_source_t *findRouterFilter(obs_source_t *source);
 inline QStringList playlist(obs_data_t *cfg,Repeats *r=nullptr,QStringList *ids=nullptr,QList<double> *gains=nullptr) {
     if(r)*r={{},countSetting(cfg,"rounds")};

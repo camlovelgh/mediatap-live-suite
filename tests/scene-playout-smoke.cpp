@@ -69,6 +69,7 @@ int wmain(int argc,wchar_t **argv){
 	auto settings=obs_data_create();
 	const auto path=QString::fromWCharArray(argv[2]);
 	mediatap::storeList(settings,{path},{{1},1},{"first"});
+	obs_data_set_int(settings,"cue_delay_ms",160);
 	auto source=obs_source_create("mediatap_playout_source","MediaTap smoke test",settings,nullptr);
 	obs_data_release(settings);
 	CHECK(source);
@@ -91,13 +92,19 @@ int wmain(int argc,wchar_t **argv){
 	programScene=obs_scene_get_source(live);
 	previewScene=obs_scene_get_source(cue);
 	obs_set_output_source(0,programScene);
+	obs_source_inc_showing(source);
 	frontendCallback(OBS_FRONTEND_EVENT_SCENE_CHANGED,nullptr);
 	Sleep(200);
-	CHECK(audioPackets==0);
+	CHECK(audioPackets==0&&obs_source_get_width(source)>0&&obs_source_media_get_state(source)==OBS_MEDIA_STATE_STOPPED);
 	programScene=previewScene;
 	obs_set_output_source(0,programScene);
 	frontendCallback(OBS_FRONTEND_EVENT_TRANSITION_STOPPED,nullptr);
+	Sleep(50);
+	app.processEvents();
+	CHECK(obs_source_media_get_state(source)==OBS_MEDIA_STATE_STOPPED&&audioPackets==0);
+	for(int i=0;i<30&&obs_source_media_get_state(source)!=OBS_MEDIA_STATE_PLAYING;++i){app.processEvents();Sleep(25);}
 	CHECK(waitState(source,OBS_MEDIA_STATE_PLAYING));
+	obs_source_dec_showing(source);
 	Sleep(450);
 	const auto position=obs_source_media_get_time(source);
 	CHECK(position>0);
@@ -143,5 +150,5 @@ int wmain(int argc,wchar_t **argv){
 	mediatap::stopScenePlayout();
 	obs_wait_for_destroy_queue();
 	obs_shutdown();
-	std::puts("PASS manual startup, studio promotion, live playlist replacement, final frame, final silence, replay, return cue, PA tracks");
+	std::puts("PASS manual startup, silent preview, delayed studio promotion, live playlist replacement, final frame, final silence, replay, return cue, PA tracks");
 }

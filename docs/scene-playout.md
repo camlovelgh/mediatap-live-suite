@@ -1,18 +1,19 @@
 # MediaTap Playout scene source
 
-This integration uses upstream MediaTap Live Suite v1.0.0 as its base. It
-keeps the upstream legacy dock's preview drift warning, stinger handling,
-seek bar, drag-and-drop reordering, context menu and JSON backup. The scene
-source also supports seeking and receives enabled-item selection, per-item
-gain and the configured cue delay when a dock playlist is applied.
+This integration uses upstream MediaTap Live Suite v1.0.0 as its base. The
+dock and existing MediaTap OBS hotkey IDs now drive the same scene source.
+The playlist editor retains seek, drag-and-drop, context actions and JSON
+backup. Applied items retain their gain, enabled selection and cue delay.
 
 Add **MediaTap Playout** to an OBS scene. Either add files in its source
 properties or choose the source in the dock's scene-source panel and use
 **편성 적용** to copy the current playlist and repeats. This is an explicit
 copy. Editing the original playlist does not change a source already on air.
 
-In Studio Mode, promote the prepared preview scene to Program to cue playback
-after the transition. A source already in Program starts in silent standby.
+In Studio Mode, placing the configured scene in Preview prepares its first
+frame silently. Promote it to Program to cue playback after the transition
+and any configured cue delay. The existing Preview Cue hotkey can select a
+unique scene containing the selected source. A source already in Program starts in silent standby.
 Use its source media control or the dock's scene-source play button. A
 completed playlist keeps the last video frame and emits no more media audio.
 

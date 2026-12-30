@@ -14,7 +14,9 @@
 #include <QFileInfo>
 namespace mediatap {
 static std::atomic<uint64_t> programEpoch{0};
-static void requestReturn(obs_source_t *source, const std::shared_ptr<std::atomic<uint64_t>> &ticket);
+static void requestReturn(obs_source_t *source, const std::shared_ptr<std::atomic<uint64_t>> &ticket,bool immediate=false);
+static void stop(void *data);
+static void play_pause(void *data,bool pause);
 static_assert(LIBOBS_API_MAJOR_VER == 33);
 
 enum Load { Idle, Loading, VideoReady, Delayed, Failed };
@@ -35,7 +37,7 @@ struct Player {
     QList<double> gains,pendingGains;
     std::atomic<float> clipGain{1.f};
     Repeats repeats, pendingRepeats;
-    bool pending=false;
+    bool pending=false, returnAfterCurrent=false;
     std::shared_ptr<std::atomic<uint64_t>> ticket=std::make_shared<std::atomic<uint64_t>>(0);
     std::atomic<qint64> play{1},round{1};
     std::atomic<int> index{},state{},width{},height{};
@@ -259,6 +261,29 @@ static void *create(obs_data_t *cfg,obs_source_t *owner)
         calldata_set_int(cd,"round",read_value(((Player*)data)->round));
         calldata_set_int(cd,"index",read_value(((Player*)data)->index));
     },p);
+    proc_handler_add(obs_source_get_proc_handler(owner),"void mt_select_item(string item, bool play, out bool accepted)",[](void *data,calldata_t *cd){
+        auto p=static_cast<Player*>(data);
+        QMutexLocker guard(&p->lock);
+        const bool play=calldata_bool(cd,"play"), active=obs_source_active(p->owner);
+        if(p->pending||play!=active)return;
+        const int index=p->ids.indexOf(QString::fromUtf8(calldata_string(cd,"item")));
+        if(index<0)return;
+        if(index==p->index && state(p)==OBS_MEDIA_STATE_PLAYING){calldata_set_bool(cd,"accepted",true);return;}
+        ++*p->ticket;
+        prepare(p,index);
+        if(play)play_pause(p,false);
+        calldata_set_bool(cd,"accepted",true);
+    },p);
+    proc_handler_add(obs_source_get_proc_handler(owner),"void mt_return_after_current(bool enabled)",[](void *data,calldata_t *cd){
+        auto p=static_cast<Player*>(data);
+        QMutexLocker guard(&p->lock);
+        p->returnAfterCurrent=calldata_bool(cd,"enabled");
+    },p);
+    proc_handler_add(obs_source_get_proc_handler(owner),"void mt_return_now()",[](void *data,calldata_t*){
+        auto p=static_cast<Player*>(data);
+        stop(p);
+        requestReturn(p->owner,p->ticket,true);
+    },p);
     update(p,cfg);
     return p;
 }
@@ -304,6 +329,7 @@ static void stop(void *data)
     QMutexLocker guard(&p->lock);
 
     ++*p->ticket;
+    p->returnAfterCurrent=false;
     const bool changed=p->pending;
     acceptPending(p);
     if (changed || p->index || p->play!=1 || p->round!=1 || state(p)!=OBS_MEDIA_STATE_STOPPED) prepare(p,0);
@@ -367,7 +393,9 @@ static void tick(void *data,float)
             actual=OBS_MEDIA_STATE_ERROR;
         if (actual==OBS_MEDIA_STATE_ENDED) {
             Cursor next{p->index,p->play,p->round};
-            if(nextAfterEdit(p,next)){
+            const bool returnAfterCurrent=p->returnAfterCurrent;
+            p->returnAfterCurrent=false;
+            if(!returnAfterCurrent&&nextAfterEdit(p,next)){
                 prepare(p,next.index,next.play,next.round);
                 play_pause(p,false);
             }
@@ -376,7 +404,7 @@ static void tick(void *data,float)
                 write_value(p->time,read_value(p->duration));
                 discard(p);
                 obs_source_media_ended(p->owner);
-                requestReturn(p->owner,p->ticket);
+                requestReturn(p->owner,p->ticket,returnAfterCurrent);
             }
             return;
         }
@@ -426,6 +454,7 @@ static void collectPlayers(obs_scene_t *scene,QSet<QString> &ids,QSet<obs_scene_
     },&context);
 }
 static QString previousProgram,preparedPreview;
+static uint64_t cueEpoch=0;
 static obs_weak_source_t *savedTransition=nullptr,*temporaryTransition=nullptr;
 static int savedDuration=0,temporaryDuration=0;
 static void restoreReturnTransition(){
@@ -476,7 +505,7 @@ static void onFrontendEvent(enum obs_frontend_event event,void *){
     case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING:
     case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
     case OBS_FRONTEND_EVENT_EXIT:
-        previousProgram.clear(); preparedPreview.clear(); previousPlayers.clear();
+        ++cueEpoch;previousProgram.clear(); preparedPreview.clear(); previousPlayers.clear();
         return;
     case OBS_FRONTEND_EVENT_TRANSITION_STOPPED:
     case OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED:
@@ -489,6 +518,7 @@ static void onFrontendEvent(enum obs_frontend_event event,void *){
     Source program(obs_frontend_get_current_scene(),obs_source_release);
     const auto programId=sceneId(program.get());
     if(event==OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED&&programId!=previousProgram)return;
+    if(programId!=previousProgram)++cueEpoch;
     const bool studio=obs_frontend_preview_program_mode_active();
     Source preview(studio?obs_frontend_get_current_preview_scene():nullptr,obs_source_release);
     QSet<QString> players;
@@ -505,7 +535,9 @@ static void onFrontendEvent(enum obs_frontend_event event,void *){
             if(!delay){obs_source_media_play_pause(source.get(),false);continue;}
             auto app=QCoreApplication::instance();
             if(!app)continue;
-            QTimer::singleShot(delay,app,[id,programId]{
+            const auto armed=cueEpoch;
+            QTimer::singleShot(delay,app,[id,programId,armed]{
+                if(cueEpoch!=armed)return;
                 Source program(obs_frontend_get_current_scene(),obs_source_release);
                 if(sceneId(program.get())!=programId)return;
                 Source source(obs_get_source_by_uuid(id.toUtf8().constData()),obs_source_release);
@@ -518,7 +550,7 @@ static void onFrontendEvent(enum obs_frontend_event event,void *){
     preparedPreview=sceneId(preview.get())!=programId?sceneId(preview.get()):QString();
     previousPlayers=players;
 }
-void stopScenePlayout(){++programEpoch;restoreReturnTransition();obs_frontend_remove_event_callback(onFrontendEvent,nullptr);}
+void stopScenePlayout(){++cueEpoch;++programEpoch;restoreReturnTransition();obs_frontend_remove_event_callback(onFrontendEvent,nullptr);}
 obs_source_t *findRouterFilter(obs_source_t *source){
     obs_source_t *found=nullptr;
     if(source)obs_source_enum_filters(source,[](obs_source_t*,obs_source_t *item,void *opaque){
@@ -545,22 +577,24 @@ void applyPlayoutRoute(obs_source_t *source,const QString &mode,bool routerOwnsP
     obs_source_set_monitoring_enabled(source,!routerOwnsPa&&mode!="output_only");
     obs_data_release(settings);
 }
-static void requestReturn(obs_source_t *owner, const std::shared_ptr<std::atomic<uint64_t>> &ticket){
+static void requestReturn(obs_source_t *owner, const std::shared_ptr<std::atomic<uint64_t>> &ticket,bool immediate){
     auto app=QCoreApplication::instance();
     if(!app||!obs_source_active(owner))return;
     auto cfg=obs_source_get_settings(owner);
-    const auto mode=QString::fromUtf8(obs_data_get_string(cfg,"end_mode"));
+    auto mode=QString::fromUtf8(obs_data_get_string(cfg,"end_mode"));
     const auto targetId=QByteArray(obs_data_get_string(cfg,"return_uuid"));
     const auto effect=QString::fromUtf8(obs_data_get_string(cfg,"return_transition"));
     const auto ms=int(obs_data_get_int(cfg,"return_ms"));
     obs_data_release(cfg);
+    if(immediate&&!targetId.isEmpty())mode="return_scene";
     if(mode!="return_scene"&&mode!="preview_scene")return;
     auto weak=std::shared_ptr<obs_weak_source_t>(obs_source_get_weak_source(owner),obs_weak_source_release);
     const auto run=ticket->load(),epoch=programEpoch.load();
-    QMetaObject::invokeMethod(app,[weak,ticket,run,epoch,mode,targetId,effect,ms]{
+    const auto expected=obs_source_media_get_state(owner);
+    QMetaObject::invokeMethod(app,[weak,ticket,run,epoch,mode,targetId,effect,ms,expected]{
         if(ticket->load()!=run||programEpoch.load()!=epoch)return;
         Source owner(obs_weak_source_get_source(weak.get()),obs_source_release);
-        if(!owner||obs_source_removed(owner.get())||obs_source_media_get_state(owner.get())!=OBS_MEDIA_STATE_ENDED)return;
+        if(!owner||obs_source_removed(owner.get())||obs_source_media_get_state(owner.get())!=expected)return;
         Source program(obs_frontend_get_current_scene(),obs_source_release);
         QSet<QString> ids;
         QSet<obs_scene_t*> visited;
@@ -579,6 +613,33 @@ static void requestReturn(obs_source_t *owner, const std::shared_ptr<std::atomic
             obs_frontend_preview_program_trigger_transition();
         }else obs_frontend_set_current_scene(target.get());
     },Qt::QueuedConnection);
+}
+
+bool cueScenePlayout(obs_source_t *source){
+    if(!source||!obs_frontend_preview_program_mode_active())return false;
+    auto contains=[source](obs_source_t *scene){
+        QSet<QString> ids;
+        QSet<obs_scene_t*> visited;
+        if(scene)collectPlayers(obs_scene_from_source(scene),ids,visited);
+        return ids.contains(sceneId(source));
+    };
+    Source preview(obs_frontend_get_current_preview_scene(),obs_source_release);
+    if(contains(preview.get()))return true;
+    Source program(obs_frontend_get_current_scene(),obs_source_release);
+    if(contains(program.get()))return false;
+    struct Candidate { decltype(contains) &matches; obs_source_t *scene=nullptr; int count=0; } candidate{contains};
+    obs_enum_scenes([](void *data,obs_source_t *scene){
+        auto &candidate=*static_cast<Candidate*>(data);
+        if(candidate.matches(scene)){
+            ++candidate.count;
+            if(!candidate.scene)candidate.scene=obs_source_get_ref(scene);
+        }
+        return candidate.count<2;
+    },&candidate);
+    Source scene(candidate.scene,obs_source_release);
+    if(candidate.count!=1||!scene)return false;
+    obs_frontend_set_current_preview_scene(scene.get());
+    return true;
 }
 
 static obs_source_info info{};

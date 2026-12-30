@@ -947,6 +947,13 @@ void LiveSuiteDockWidget::updateDockLayout(int width)
 		m_playlistTable->setColumnHidden(column,compact);
 }
 
+obs_source_t *LiveSuiteDockWidget::selectedPlayout() const
+{
+	if(!m_sceneTargets)return nullptr;
+	const auto id=m_sceneTargets->currentData().toString();
+	return id.isEmpty()?nullptr:obs_get_source_by_uuid(id.toUtf8().constData());
+}
+
 void LiveSuiteDockWidget::setupUi()
 {
 	setMinimumSize(280, 220);
@@ -1171,6 +1178,7 @@ void LiveSuiteDockWidget::setupUi()
 	legacyLayout->setContentsMargins(0,0,0,0);
 	legacyLayout->addLayout(primaryBar);
 	operations->addWidget(legacyTransport);
+	legacyTransport->hide();
 
 	auto *subCtrlBar = new QHBoxLayout();
 	subCtrlBar->setSpacing(5);
@@ -1250,7 +1258,6 @@ void LiveSuiteDockWidget::setupUi()
 	operations->insertWidget(operations->indexOf(m_audioMeterContainer),device);
 	device->setToolTip(QStringLiteral("OBS 설정 → 오디오 → 고급 → 모니터링 장치"));
 	device->setStyleSheet(QStringLiteral("color:#AEBBCB;font-size:12px;"));
-	auto *legacy = new QCheckBox(QStringLiteral("기존 독 송출 사용"),contentWidget);
 	auto *buttons = new QHBoxLayout();
 	auto *apply = new QPushButton(QStringLiteral("편성 적용"),sourcePanel);
 	apply->setStyleSheet(QStringLiteral("QPushButton:enabled{background:#1D8179;color:#FFFFFF;font-weight:bold;}"));
@@ -1262,13 +1269,13 @@ void LiveSuiteDockWidget::setupUi()
 	sourceLayout->addLayout(buttons);
 	operations->insertWidget(0,sourcePanel);
 	operations->addStretch(1);
-	auto selectedSource=[targets]{
+	auto selectedSource=[this]{
 		return std::unique_ptr<obs_source_t,decltype(&obs_source_release)>(
-			obs_get_source_by_uuid(targets->currentData().toString().toUtf8().constData()),obs_source_release);
+			selectedPlayout(),obs_source_release);
 	};
 	connect(apply,&QPushButton::clicked,this,[this,selectedSource]{
 		auto source=selectedSource();
-		if(!source||m_aiClipMixer->isActive())return;
+		if(!source)return;
 		const auto state=obs_source_media_get_state(source.get());
 		if(state==OBS_MEDIA_STATE_PLAYING||state==OBS_MEDIA_STATE_PAUSED){
 			const auto answer=QMessageBox::question(this,QStringLiteral("송출 중 편성 변경"),
@@ -1308,14 +1315,8 @@ void LiveSuiteDockWidget::setupUi()
 		obs_data_release(cfg);
 		obs_source_set_monitoring_enabled(source.get(),false);
 	});
-	connect(play,&QPushButton::clicked,this,[this,selectedSource]{
-		auto source=selectedSource();
-		if(source&&!m_aiClipMixer->isActive())obs_source_media_play_pause(source.get(),false);
-	});
-	connect(pause,&QPushButton::clicked,this,[selectedSource]{
-		if(auto source=selectedSource())
-			obs_source_media_play_pause(source.get(),obs_source_media_get_state(source.get())==OBS_MEDIA_STATE_PLAYING);
-	});
+	connect(play,&QPushButton::clicked,this,&LiveSuiteDockWidget::onPlayClicked);
+	connect(pause,&QPushButton::clicked,this,&LiveSuiteDockWidget::onPauseResumeClicked);
 	connect(stop,&QPushButton::clicked,this,[selectedSource]{if(auto source=selectedSource())obs_source_media_stop(source.get());});
 	connect(m_mediaAudioModeCombo,&QComboBox::activated,this,[this,selectedSource](int){
 		if(auto source=selectedSource()){
@@ -1330,19 +1331,20 @@ void LiveSuiteDockWidget::setupUi()
 		}
 	});
 	auto *timer=new QTimer(sourcePanel);
-	connect(timer,&QTimer::timeout,this,[this,targets,device,apply,play,pause,stop,buttons,legacyTransport,selectedSource,legacy]{
+	connect(timer,&QTimer::timeout,this,[this,targets,device,apply,play,pause,stop,buttons,selectedSource]{
 		if(!targets->view()->isVisible()){
 			const auto selected=targets->currentData();
 			QSignalBlocker blocker(targets);
 			targets->clear();
-			targets->addItem(legacy->isChecked()?QStringLiteral("기존 독 송출"):QStringLiteral("장면 소스 선택"));
+			targets->addItem(QStringLiteral("MediaTap Playout 소스 선택"));
 			obs_enum_sources([](void *data,obs_source_t *source){
 				if(!strcmp(obs_source_get_id(source),"mediatap_playout_source"))
 					static_cast<QComboBox*>(data)->addItem(QString::fromUtf8(obs_source_get_name(source)),
 						QString::fromUtf8(obs_source_get_uuid(source)));
 				return true;
 			},targets);
-			targets->setCurrentIndex(qMax(0,targets->findData(selected)));
+			const int index=targets->findData(selected);
+			targets->setCurrentIndex(index>0?index:targets->count()==2?1:0);
 		}
 		const char *monitor=nullptr,*id=nullptr;
 		obs_get_audio_monitoring_device(&monitor,&id);
@@ -1350,9 +1352,8 @@ void LiveSuiteDockWidget::setupUi()
 		auto source=selectedSource();
 		const bool selectionChanged=m_sceneSourceSelected!=bool(source);
 		m_sceneSourceSelected=bool(source);
-		legacyTransport->setVisible(!source&&legacy->isChecked());
-		for(int i=0;i<buttons->count();++i)buttons->itemAt(i)->widget()->setVisible(source||!legacy->isChecked());
-		if(!source&&!legacy->isChecked()){
+		for(int i=0;i<buttons->count();++i)buttons->itemAt(i)->widget()->setVisible(true);
+		if(!source){
 			m_onAirBadge->setText(QStringLiteral("○ 대기"));
 			m_nowPlayingLabel->setText(QStringLiteral("장면 소스를 선택하세요"));
 			m_nowPlayingLabel->setStyleSheet(QStringLiteral("color:#D6E0EB;font-size:13px;font-weight:bold;"));
@@ -1389,20 +1390,20 @@ void LiveSuiteDockWidget::setupUi()
 				[](const QString &path,const RuntimeRow &row){return path==row.data.filePath;});
 			for(int row=0;row<m_playlistTable->rowCount();++row){
 				const bool active=(m_rows.value(row).itemId==activeId||(samePlaylist&&!pending&&row==cursor.index))&&
-					(state==OBS_MEDIA_STATE_PLAYING||state==OBS_MEDIA_STATE_PAUSED);
+					state==OBS_MEDIA_STATE_PLAYING&&obs_source_active(source.get());
 				const bool done=samePlaylist&&(row<cursor.index||state==OBS_MEDIA_STATE_ENDED);
 				if(auto *badge=m_playlistTable->item(row,kColStatus)){
 					badge->setText(active?QStringLiteral("▶"):done?QStringLiteral("✓"):QString());
-					badge->setForeground(QColor("#69E8CB"));
+					badge->setForeground(QColor(active?"#FF9B9B":"#69E8CB"));
 				}
 				for(int col=0;col<kColCount;++col)
-					if(auto *cell=m_playlistTable->item(row,col))cell->setBackground(active?QBrush(QColor("#16504D")):QBrush());
+					if(auto *cell=m_playlistTable->item(row,col))cell->setBackground(active?QBrush(QColor("#68262E")):QBrush());
 			}
 			const auto position=obs_source_media_get_time(source.get());
 			const bool ended=state==OBS_MEDIA_STATE_ENDED;
 			const bool playing=state==OBS_MEDIA_STATE_PLAYING;
 			const bool paused=state==OBS_MEDIA_STATE_PAUSED;
-			m_onAirBadge->setText(playing?"● 송출 중":paused?"Ⅱ 일시정지":ended?"✓ 송출 완료":"○ 대기");
+			m_onAirBadge->setText(playing?"● 송출 중":paused?"Ⅱ 일시정지":ended?"✓ 송출 완료":(!obs_source_active(source.get())&&obs_source_showing(source.get())&&obs_source_get_width(source.get())>0)?"● 프리뷰 준비":"○ 대기");
 			m_onAirBadge->setStyleSheet(QString::fromUtf8(playing?kBadgeOnAirStyle:kBadgeReadyStyle));
 			const auto name=QFileInfo(activePath.isEmpty()?paths.value(cursor.index):activePath).fileName();
 			m_nowPlayingLabel->setText(name);
@@ -1444,8 +1445,8 @@ void LiveSuiteDockWidget::setupUi()
 		}
 		const auto state=source?obs_source_media_get_state(source.get()):OBS_MEDIA_STATE_NONE;
 		const bool playing=state==OBS_MEDIA_STATE_PLAYING,paused=state==OBS_MEDIA_STATE_PAUSED;
-		apply->setEnabled(bool(source)&&!m_aiClipMixer->isActive());
-		play->setEnabled(source&&obs_source_active(source.get())&&!playing&&!m_aiClipMixer->isActive());
+		apply->setEnabled(bool(source));
+		play->setEnabled(source&&obs_source_active(source.get())&&!playing);
 		stop->setEnabled(bool(source)&&(playing||paused||state==OBS_MEDIA_STATE_ENDED));
 		for(auto *button:{m_prevButton,m_videoCueButton,m_pauseResumeButton,m_returnNowButton,m_nextButton})
 			if(m_sceneSourceSelected)button->setEnabled(false);
@@ -1640,7 +1641,6 @@ void LiveSuiteDockWidget::setupUi()
 	auto *settingsLayout = new QVBoxLayout(m_settingsPanel);
 	settingsLayout->setContentsMargins(2, 4, 2, 2);
 	settingsLayout->setSpacing(6);
-	settingsLayout->addWidget(legacy);
 
 	auto *coreGroup = new QGroupBox(QStringLiteral("방송 / 플레이리스트 설정"), m_settingsPanel);
 	auto *coreLayout = new QVBoxLayout(coreGroup);
@@ -3037,53 +3037,14 @@ void LiveSuiteDockWidget::onTableContextMenuRequested(const QPoint &pos)
 	if (row >= 0 && row < m_rows.size()) {
 		m_playlistTable->selectRow(row);
 
-		const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-		const bool playable = isRowPlayable(row);
-		const bool hasReturnScene =
-			m_returnSceneCombo && !m_returnSceneCombo->currentText().isEmpty();
-		const bool canCuePvw =
-			playable &&
-			(st == AiClipMixer::PlayState::IDLE ||
-			 st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
-			 st == AiClipMixer::PlayState::STANDBY);
-		const bool isCurrentActiveRow =
-			m_aiClipMixer->isActive() && m_rows[row].itemId == m_playingItemId;
-
-		QAction *actPreview = menu.addAction(QStringLiteral("프리뷰 대기 (PVW 첫 프레임)"));
-		actPreview->setEnabled(canCuePvw);
-		connect(actPreview, &QAction::triggered, this, [this, row]() {
-			cuePreviewAtRow(row);
-		});
-
-		const bool isLivePlaying =
-			(st == AiClipMixer::PlayState::STARTING ||
-			 st == AiClipMixer::PlayState::PLAYING ||
-			 st == AiClipMixer::PlayState::CROSSFADING);
-		QAction *actPlayNow = menu.addAction(
-			isLivePlaying ? QStringLiteral("▶ 이 영상으로 즉시 전환")
-				      : QStringLiteral("▶ 바로 송출 (ON AIR)"));
-		actPlayNow->setEnabled(
-			playable && hasReturnScene && st != AiClipMixer::PlayState::RETURNING);
-		connect(actPlayNow, &QAction::triggered, this, [this, row, st, isLivePlaying]() {
-			if (!m_aiClipMixer || !isRowPlayable(row)) {
-				return;
-			}
-			if (isLivePlaying) {
-				m_currentClipRepeatIndex = 1;
-				m_completedItemIds.remove(m_rows[row].itemId);
-				m_aiClipMixer->JumpToClip(buildClipInfoForRow(row));
-			} else if ((st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
-				    st == AiClipMixer::PlayState::STANDBY) &&
-				   m_rows[row].itemId == m_playingItemId) {
-				syncConfigFromUi(false);
-				m_aiClipMixer->PlayFromStandby();
-			} else {
-				if (st == AiClipMixer::PlayState::PREVIEW_STANDBY) {
-					m_aiClipMixer->CancelPreviewStandby();
-				}
-				startPlaybackAtRow(row);
-			}
-		});
+		std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+		const bool playable=isRowPlayable(row), active=source&&obs_source_active(source.get());
+		auto *cue=menu.addAction(QStringLiteral("프리뷰 첫 화면 준비"));
+		cue->setEnabled(playable&&source&&!active&&obs_frontend_preview_program_mode_active());
+		connect(cue,&QAction::triggered,this,[this,row]{cuePreviewAtRow(row);});
+		auto *playNow=menu.addAction(QStringLiteral("이 영상부터 송출"));
+		playNow->setEnabled(playable&&active);
+		connect(playNow,&QAction::triggered,this,[this,row]{startPlaybackAtRow(row);});
 
 		menu.addSeparator();
 
@@ -3102,7 +3063,6 @@ void LiveSuiteDockWidget::onTableContextMenuRequested(const QPoint &pos)
 		menu.addSeparator();
 
 		QAction *actDelete = menu.addAction(QStringLiteral("삭제"));
-		actDelete->setEnabled(!isCurrentActiveRow);
 		connect(actDelete, &QAction::triggered, this, &LiveSuiteDockWidget::onDeleteClipClicked);
 	} else {
 		menu.addAction(QStringLiteral("영상 파일 추가..."),
@@ -3243,222 +3203,85 @@ void LiveSuiteDockWidget::commitNextClip(const QString &itemId)
 
 void LiveSuiteDockWidget::startPlaybackAtRow(int row)
 {
-	if(m_sceneSourceSelected)return;
-	if (!m_aiClipMixer || !isRowPlayable(row)) {
-		return;
-	}
-	syncConfigFromUi(false);
-	const std::string filePath = m_rows[row].data.filePath.toUtf8().toStdString();
-	if (m_aiClipMixer->PlayClip(filePath, m_rows[row].data.gainDb)) {
-		m_completedItemIds.clear();
-		for (int i = 0; i < row; ++i) {
-			if (m_rows[i].data.enabled) {
-				m_completedItemIds.insert(m_rows[i].itemId);
-			}
-		}
-		m_playingItemId = m_rows[row].itemId;
-		m_currentClipRepeatIndex = 1;
-		m_currentPlaylistLoopIndex = 1;
-		updateRowVisuals();
-		updateNextClipLabel();
-		updateRuntimeTotals();
-	}
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(!source||!isRowPlayable(row))return;
+	calldata_t cd{};
+	calldata_set_string(&cd,"item",m_rows[row].itemId.toUtf8().constData());
+	calldata_set_bool(&cd,"play",true);
+	proc_handler_call(obs_source_get_proc_handler(source.get()),"mt_select_item",&cd);
+	calldata_free(&cd);
 }
 
 void LiveSuiteDockWidget::onPlayClicked()
 {
-	if(m_sceneSourceSelected)return;
-	if (!m_aiClipMixer) {
-		return;
-	}
-
-	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
-	    st == AiClipMixer::PlayState::STANDBY) {
-		syncConfigFromUi(false);
-		m_aiClipMixer->PlayFromStandby();
-		return;
-	}
-	if (m_aiClipMixer->isActive()) {
-		// Safety lock: only resume if paused; do NOT abort ON AIR playback on accidental click
-		// (dedicated [즉시 복귀] button handles intentional stop/return)
-		if (m_aiClipMixer->isPaused()) {
-			m_aiClipMixer->setPaused(false);
-		}
-		return;
-	}
-
-	const int row = targetStartRow();
-	if (row >= 0) {
-		startPlaybackAtRow(row);
-	}
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source)obs_source_media_play_pause(source.get(),false);
 }
 
 void LiveSuiteDockWidget::cuePreviewAtRow(int row)
 {
-	if (!m_aiClipMixer || !isRowPlayable(row)) {
-		return;
-	}
-
-	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st != AiClipMixer::PlayState::IDLE &&
-	    st != AiClipMixer::PlayState::PREVIEW_STANDBY &&
-	    st != AiClipMixer::PlayState::STANDBY) {
-		return;
-	}
-
-	syncConfigFromUi(false);
-	if (m_aiClipMixer->CuePreview(
-		    m_rows[row].data.filePath.toUtf8().toStdString(),
-		    m_rows[row].data.gainDb)) {
-		if (m_playlistTable && m_playlistTable->currentRow() != row) {
-			const QSignalBlocker b(m_playlistTable);
-			m_playlistTable->selectRow(row);
-		}
-		// Sync auto-detected returnScene into combo if it was previously empty
-		if (m_returnSceneCombo &&
-		    !m_aiClipMixer->config().returnScene.isEmpty() &&
-		    m_returnSceneCombo->currentText() != m_aiClipMixer->config().returnScene) {
-			const QSignalBlocker b(m_returnSceneCombo);
-			const int idx = m_returnSceneCombo->findText(m_aiClipMixer->config().returnScene);
-			if (idx >= 0) {
-				m_returnSceneCombo->setCurrentIndex(idx);
-			}
-		}
-		m_playingItemId = m_rows[row].itemId;
-		m_currentClipRepeatIndex = 1;
-		m_currentPlaylistLoopIndex = 1;
-		updateRowVisuals();
-		updateNextClipLabel();
-		updateRuntimeTotals();
-		updateTransportState();
-	}
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(!source||!isRowPlayable(row))return;
+	calldata_t cd{};
+	calldata_set_string(&cd,"item",m_rows[row].itemId.toUtf8().constData());
+	calldata_set_bool(&cd,"play",false);
+	proc_handler_call(obs_source_get_proc_handler(source.get()),"mt_select_item",&cd);
+	const bool accepted=calldata_bool(&cd,"accepted");
+	calldata_free(&cd);
+	if(accepted)cueScenePlayout(source.get());
 }
 
 void LiveSuiteDockWidget::onStandbyCueClicked()
 {
-	if(m_sceneSourceSelected)return;
-	if (!m_aiClipMixer) {
-		return;
-	}
-
-	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st != AiClipMixer::PlayState::IDLE &&
-	    st != AiClipMixer::PlayState::PREVIEW_STANDBY &&
-	    st != AiClipMixer::PlayState::STANDBY) {
-		return;
-	}
-
-	const int row = targetStartRow();
-
-	// If in PREVIEW_STANDBY and OBS Preview drifted to another scene, 1-click restores Preview in 0ms
-	if (st == AiClipMixer::PlayState::PREVIEW_STANDBY &&
-	    !m_aiClipMixer->isPublicPlayoutSceneInPreview()) {
-		if (row < 0 || !isRowPlayable(row) || m_rows[row].itemId == m_playingItemId) {
-			m_aiClipMixer->restorePreviewScene();
-			updateTransportState();
-			return;
-		}
-	}
-
-	if (!isRowPlayable(row)) {
-		return;
-	}
-	cuePreviewAtRow(row);
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source)cueScenePlayout(source.get());
 }
 
 void LiveSuiteDockWidget::onPauseResumeClicked()
 {
-	if (!m_aiClipMixer) {
-		return;
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source){
+		auto state=obs_source_media_get_state(source.get());
+		if(state==OBS_MEDIA_STATE_PLAYING||state==OBS_MEDIA_STATE_PAUSED)
+			obs_source_media_play_pause(source.get(),state==OBS_MEDIA_STATE_PLAYING);
 	}
-
-	const AiClipMixer::PlayState st = m_aiClipMixer->playState();
-	if (st == AiClipMixer::PlayState::IDLE ||
-	    st == AiClipMixer::PlayState::PREVIEW_STANDBY ||
-	    st == AiClipMixer::PlayState::STANDBY) {
-		onStandbyCueClicked();
-		return;
-	}
-
-	m_aiClipMixer->togglePause();
 }
 
 void LiveSuiteDockWidget::onStopReturnClicked()
 {
-	if (m_aiClipMixer) {
-		m_aiClipMixer->returnImmediately();
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source){
+		calldata_t cd{};
+		proc_handler_call(obs_source_get_proc_handler(source.get()),"mt_return_now",&cd);
+		calldata_free(&cd);
 	}
 }
 
 void LiveSuiteDockWidget::onPrevClipClicked()
 {
-	if (!m_aiClipMixer || m_rows.isEmpty()) {
-		return;
-	}
-
-	if (!m_aiClipMixer->isActive()) {
-		if (m_playlistTable) {
-			const int cur = m_playlistTable->currentRow();
-			const int prevRow = (cur <= 0) ? (m_rows.size() - 1) : (cur - 1);
-			m_playlistTable->selectRow(prevRow);
-		}
-		return;
-	}
-
-	const int activeRow = findRowById(m_playingItemId);
-	int prevRow = -1;
-	for (int i = activeRow - 1; i >= 0; --i) {
-		if (isRowPlayable(i)) {
-			prevRow = i;
-			break;
-		}
-	}
-	if (prevRow < 0) {
-		prevRow = std::max(0, activeRow);
-	}
-	if (!isRowPlayable(prevRow)) {
-		return;
-	}
-	m_currentClipRepeatIndex = 1;
-	m_completedItemIds.remove(m_rows[prevRow].itemId);
-	m_aiClipMixer->JumpToClip(buildClipInfoForRow(prevRow));
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source)obs_source_media_previous(source.get());
 }
 
 void LiveSuiteDockWidget::onNextClipClicked()
 {
-	if (!m_aiClipMixer || m_rows.isEmpty()) {
-		return;
-	}
-
-	if (!m_aiClipMixer->isActive()) {
-		if (m_playlistTable) {
-			const int nextRow = (m_playlistTable->currentRow() + 1) % m_rows.size();
-			m_playlistTable->selectRow(nextRow);
-		}
-		return;
-	}
-
-	const int activeRow = findRowById(m_playingItemId);
-	for (int i = activeRow + 1; i < m_rows.size(); ++i) {
-		if (isRowPlayable(i)) {
-			m_aiClipMixer->JumpToClip(buildClipInfoForRow(i));
-			return;
-		}
-	}
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source)obs_source_media_next(source.get());
 }
 
 void LiveSuiteDockWidget::onEmergencyRecoverClicked()
 {
-	if (m_aiClipMixer) {
-		m_aiClipMixer->emergencyRecover();
-	}
+	onStopReturnClicked();
 }
 
 void LiveSuiteDockWidget::onReturnAfterCurrentToggled(bool checked)
 {
-	if (m_aiClipMixer) {
-		m_aiClipMixer->setReturnAfterCurrent(checked);
+	std::unique_ptr<obs_source_t,decltype(&obs_source_release)> source(selectedPlayout(),obs_source_release);
+	if(source){
+		calldata_t cd{};
+		calldata_set_bool(&cd,"enabled",checked);
+		proc_handler_call(obs_source_get_proc_handler(source.get()),"mt_return_after_current",&cd);
+		calldata_free(&cd);
 	}
 	if (m_returnAfterCurrentButton) {
 		m_returnAfterCurrentButton->setStyleSheet(QString::fromUtf8(

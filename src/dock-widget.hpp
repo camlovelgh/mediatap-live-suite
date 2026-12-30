@@ -95,6 +95,7 @@ private:
 
 	void setupUi();
 	void updateDockLayout(int width);
+	obs_source_t *selectedPlayout() const;
 	QBoxLayout *m_workspaceLayout=nullptr, *m_headlineLayout=nullptr;
 	QWidget *m_playlistPane=nullptr, *m_operationsPane=nullptr;
 	QComboBox *m_sceneTargets=nullptr;
