@@ -2,16 +2,20 @@
 #include <windows.h>
 #include <cstdio>
 #include <atomic>
+#include <QCoreApplication>
 
 // Use actual libobs for playback while controlling the frontend's scene events.
 static obs_source_t *programScene, *previewScene;
 static bool studio = true;
+static int returned=0;
+static void testTrigger(){++returned;}
 static obs_frontend_event_cb frontendCallback;
 static obs_source_t *testProgram(){return obs_source_get_ref(programScene);}
 static obs_source_t *testPreview(){return obs_source_get_ref(previewScene);}
 static bool testStudio(){return studio;}
 static void testAdd(obs_frontend_event_cb cb,void *){frontendCallback=cb;}
 static void testRemove(obs_frontend_event_cb,void *){frontendCallback=nullptr;}
+#define obs_frontend_preview_program_trigger_transition testTrigger
 #define obs_frontend_get_current_scene testProgram
 #define obs_frontend_get_current_preview_scene testPreview
 #define obs_frontend_preview_program_mode_active testStudio
@@ -39,6 +43,10 @@ static bool waitState(obs_source_t *source,obs_media_state state,int timeout=500
 #define CHECK(expr) do { if(!(expr)){std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#expr);return 1;} } while(0)
 int wmain(int argc,wchar_t **argv){
 	CHECK(argc==3);
+	int appArgc=1;
+	char appName[]="mediatap-smoke";
+	char *appArgv[]={appName,nullptr};
+	QCoreApplication app(appArgc,appArgv);
 	SetDllDirectoryW(argv[1]);
 	const QString base=QString::fromWCharArray(argv[1]);
 	CHECK(obs_startup("en-US",nullptr,nullptr));
@@ -59,7 +67,8 @@ int wmain(int argc,wchar_t **argv){
 	CHECK(obs_init_module(module));
 	mediatap::registerScenePlayout();
 	auto settings=obs_data_create();
-	mediatap::storeList(settings,{QString::fromWCharArray(argv[2])},{{1},1});
+	const auto path=QString::fromWCharArray(argv[2]);
+	mediatap::storeList(settings,{path},{{1},1},{"first"});
 	auto source=obs_source_create("mediatap_playout_source","MediaTap smoke test",settings,nullptr);
 	obs_data_release(settings);
 	CHECK(source);
@@ -89,6 +98,25 @@ int wmain(int argc,wchar_t **argv){
 	obs_set_output_source(0,programScene);
 	frontendCallback(OBS_FRONTEND_EVENT_TRANSITION_STOPPED,nullptr);
 	CHECK(waitState(source,OBS_MEDIA_STATE_PLAYING));
+	Sleep(450);
+	const auto position=obs_source_media_get_time(source);
+	CHECK(position>0);
+	auto patch=obs_data_create();
+	mediatap::storeList(patch,{path},{{1},1},{"replacement"});
+	obs_source_update(source,patch);
+	obs_data_release(patch);
+	Sleep(250);
+	CHECK(obs_source_media_get_state(source)==OBS_MEDIA_STATE_PLAYING);
+	CHECK(obs_source_media_get_time(source)>=position);
+	bool replaced=false;
+	for(int i=0;i<160&&!replaced;++i){
+		calldata_t cd{};
+		proc_handler_call(obs_source_get_proc_handler(source),"sj_status",&cd);
+		replaced=!strcmp(calldata_string(&cd,"item"),"replacement");
+		calldata_free(&cd);
+		if(!replaced)Sleep(25);
+	}
+	CHECK(replaced);
 	CHECK(waitState(source,OBS_MEDIA_STATE_ENDED));
 	Sleep(250);
 	const auto finalFrame=pictureHash.load();
@@ -96,8 +124,16 @@ int wmain(int argc,wchar_t **argv){
 	Sleep(450);
 	CHECK(finalFrame!=0&&finalFrame!=firstFrame&&pictureHash==finalFrame);
 	CHECK(audioPackets==finalPackets&&finalPackets>0);
+	auto finish=obs_data_create();
+	obs_data_set_string(finish,"end_mode","preview_scene");
+	obs_source_update(source,finish);
+	obs_data_release(finish);
+	previewScene=obs_scene_get_source(live);
 	obs_source_media_play_pause(source,false);
 	CHECK(waitState(source,OBS_MEDIA_STATE_PLAYING));
+	CHECK(waitState(source,OBS_MEDIA_STATE_ENDED));
+	for(int i=0;i<20&&!returned;++i){app.processEvents();Sleep(20);}
+	CHECK(returned==1);
 	obs_remove_raw_video_callback(video,nullptr);
 	obs_source_remove_audio_capture_callback(source,audio,nullptr);
 	obs_set_output_source(0,nullptr);
@@ -107,5 +143,5 @@ int wmain(int argc,wchar_t **argv){
 	mediatap::stopScenePlayout();
 	obs_wait_for_destroy_queue();
 	obs_shutdown();
-	std::puts("PASS manual startup, studio promotion, final frame, final silence, replay, PA tracks");
+	std::puts("PASS manual startup, studio promotion, live playlist replacement, final frame, final silence, replay, return cue, PA tracks");
 }

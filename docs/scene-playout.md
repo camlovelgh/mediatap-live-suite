@@ -1,5 +1,11 @@
 # MediaTap Playout scene source
 
+This integration uses upstream MediaTap Live Suite v1.0.0 as its base. It
+keeps the upstream legacy dock's preview drift warning, stinger handling,
+seek bar, drag-and-drop reordering, context menu and JSON backup. The scene
+source also supports seeking and receives enabled-item selection, per-item
+gain and the configured cue delay when a dock playlist is applied.
+
 Add **MediaTap Playout** to an OBS scene. Either add files in its source
 properties or choose the source in the dock's scene-source panel and use
 **편성 적용** to copy the current playlist and repeats. This is an explicit
@@ -10,11 +16,31 @@ after the transition. A source already in Program starts in silent standby.
 Use its source media control or the dock's scene-source play button. A
 completed playlist keeps the last video frame and emits no more media audio.
 
-The PA device is the OBS monitoring device. Select the hardware output under
-OBS **Settings → Audio → Advanced → Monitoring Device**. The dock shows its
-name. Select PA + broadcast, broadcast only, or PA only in the dock.
-Returning from PA only restores the previously assigned broadcast tracks.
-Keep PA monitoring out of any desktop-audio loopback used by the stream.
+## Live edits and return
+
+Edit the dock playlist, then click the teal **편성 적용** button. During
+playback or pause the dock asks for confirmation. The active decoder keeps
+playing, even if its row was removed. The newest confirmed edit becomes the
+schedule at the next item boundary. A rejected edit leaves playback unchanged.
+The active row uses its stable item ID and is highlighted independently of selection.
+
+The default completion is a silent hold on the last frame. To return on normal
+completion, choose the end action and an OBS scene in settings before applying
+the playlist. The scene is stored by UUID. Invalid destinations leave the last
+frame on screen. Automatic item fade defaults to 300 ms and uses a fade through
+black. Automatic scene-return fade defaults to 1 second. Named return transitions
+use the OBS transition settings. The scene-source item switches for non-fade
+effects are cuts, while the legacy dock can use OBS scene transitions.
+
+## PA with SJ-Audio Router
+
+Register **MediaTap Playout** in SJ-Audio Router's **＋ 미디어 추가**, or add
+its filter manually to the scene source. Choose the speaker or audio interface
+in Router, which owns the PA endpoint and levels. For scene sources, MediaTap
+changes the filter's PA switch and the source's broadcast track assignment,
+and disables native OBS monitoring to avoid a duplicate PA feed. Without an
+enabled Router filter the dock asks for registration before switching to a PA
+mode. Existing broadcast track assignments are restored on leaving PA-only.
 
 ## Dock layout
 

@@ -33,10 +33,8 @@ constexpr const char *kInternalDeckNames[2] = {
 
 constexpr int kFadeTickMs = 20;
 constexpr int kPlayoutTickMs = 50;
-constexpr int kClipDissolveDurationMs = 400;
 constexpr int64_t kHardLockMs = 1500;
 constexpr int64_t kConfirmPlayingMinTimeMs = 200;
-constexpr int64_t kConfirmPlayingMinDurationMs = 1000;
 constexpr int64_t kPreloadMinTimeMs = 1000;
 constexpr int64_t kCrossfadeMinDurationMs = 2000;
 constexpr int64_t kCrossfadeMinTimeMs = 1000;
@@ -52,7 +50,8 @@ AiClipMixer::AiClipMixer(QObject *parent)
 	: QObject(parent),
 	  m_fadeTimer(new QTimer(this)),
 	  m_playoutTimer(new QTimer(this)),
-	  m_returnFallbackTimer(new QTimer(this))
+	  m_returnFallbackTimer(new QTimer(this)),
+	  m_activateDelayTimer(new QTimer(this))
 {
 	last_switch_time_ = std::chrono::steady_clock::now() - std::chrono::seconds(10);
 
@@ -67,7 +66,35 @@ AiClipMixer::AiClipMixer(QObject *parent)
 		onReturnFallbackTimeout();
 	});
 
+	m_activateDelayTimer->setSingleShot(true);
+	connect(m_activateDelayTimer, &QTimer::timeout, this, [this]() {
+		m_activateDelayPending = false;
+		if (m_shuttingDown || m_playState != PlayState::PREVIEW_STANDBY) {
+			return;
+		}
+		if (!isPublicPlayoutSceneOnProgram()) {
+			mt_info("[Playout] Activate delay timer expired but playout scene is no longer on Program; restoring audio");
+			restoreAudioImmediate(false);
+			return;
+		}
+		mt_info("[Playout] Activate delay (%dms) elapsed -> starting cued playback on Deck A",
+			m_config.activateDelayMs);
+		startPlaybackFromCuedDeckA();
+	});
+
 	loadPresets();
+}
+
+void AiClipMixer::cancelActivateDelayTimer(bool restoreAudioIfPending)
+{
+	const bool wasPending = m_activateDelayPending;
+	m_activateDelayPending = false;
+	if (m_activateDelayTimer && m_activateDelayTimer->isActive()) {
+		m_activateDelayTimer->stop();
+	}
+	if (wasPending && restoreAudioIfPending) {
+		restoreAudioImmediate(false);
+	}
 }
 
 AiClipMixer::~AiClipMixer()
@@ -80,6 +107,7 @@ void AiClipMixer::shutdown()
 	m_shuttingDown = true;
 	play_session_id_.fetch_add(1);
 
+	cancelActivateDelayTimer(false);
 	if (m_playoutTimer && m_playoutTimer->isActive()) {
 		m_playoutTimer->stop();
 	}
@@ -91,6 +119,7 @@ void AiClipMixer::shutdown()
 	m_pendingClipEndSession = 0;
 	m_isPaused = false;
 	m_standbyHoldPending = false;
+	m_cuedSeekMs = 0;
 
 	disconnectMediaEnded();
 	restoreAudioImmediate(false);
@@ -106,6 +135,7 @@ void AiClipMixer::onSceneCollectionReset()
 	}
 
 	play_session_id_.fetch_add(1);
+	cancelActivateDelayTimer(false);
 	if (m_playoutTimer && m_playoutTimer->isActive()) {
 		m_playoutTimer->stop();
 	}
@@ -120,6 +150,7 @@ void AiClipMixer::onSceneCollectionReset()
 	preloaded_item_id_.clear();
 	m_returnAfterCurrent = false;
 	m_standbyHoldPending = false;
+	m_cuedSeekMs = 0;
 	resetPauseState();
 
 	disconnectMediaEnded();
@@ -165,63 +196,81 @@ bool AiClipMixer::isKeepTransitionLabel(const QString &name)
 	       trimmed == QStringLiteral("[Keep Current]");
 }
 
-bool AiClipMixer::isAutoFadeTransitionLabel(const QString &name)
+bool AiClipMixer::isCutClipTransition(const QString &modeOrName)
 {
-	const QString trimmed = name.trimmed();
-	return trimmed == QString::fromUtf8(kAutoFadeTransitionLabel) ||
-	       trimmed == QStringLiteral("[Auto Fade 400ms]");
+	const QString t = modeOrName.trimmed();
+	return t.compare(QStringLiteral("cut"), Qt::CaseInsensitive) == 0 ||
+	       t.compare(QStringLiteral("컷"), Qt::CaseInsensitive) == 0 ||
+	       t.compare(QStringLiteral("컷 (즉시 전환)"), Qt::CaseInsensitive) == 0 ||
+	       t.compare(QStringLiteral("자르기"), Qt::CaseInsensitive) == 0;
 }
 
-bool AiClipMixer::isClipTransitionConfigured() const
+QString AiClipMixer::normalizeClipTransitionMode(const QString &raw, bool allowEmpty)
 {
-	return !isKeepTransitionLabel(m_config.clipTransition);
+	const QString trimmed = raw.trimmed();
+	if (allowEmpty && trimmed.isEmpty()) {
+		return QString();
+	}
+	return isCutClipTransition(trimmed) ? QStringLiteral("cut") : QStringLiteral("fade");
 }
 
-ClipTransitionInfo AiClipMixer::inspectClipTransition() const
+bool AiClipMixer::isPublicPlayoutSceneInPreview() const
 {
-	ClipTransitionInfo info;
-	if (!isClipTransitionConfigured()) {
-		return info;
+	if (m_shuttingDown || !m_publicPlayoutScene ||
+	    !obs_frontend_preview_program_mode_active()) {
+		return false;
+	}
+	const obs_source_t *pubSrc = obs_scene_get_source(m_publicPlayoutScene);
+	if (!pubSrc) {
+		return false;
+	}
+	obs_source_t *curPvw = obs_frontend_get_current_preview_scene();
+	const bool match = (curPvw == pubSrc);
+	if (curPvw) {
+		obs_source_release(curPvw);
+	}
+	return match;
+}
+
+bool AiClipMixer::restorePreviewScene()
+{
+	if (m_shuttingDown || !ensureInternalDecks() || !m_publicPlayoutScene) {
+		return false;
+	}
+	if (!obs_frontend_preview_program_mode_active()) {
+		obs_frontend_set_preview_program_mode(true);
+	}
+	obs_frontend_set_current_preview_scene(obs_scene_get_source(m_publicPlayoutScene));
+	return isPublicPlayoutSceneInPreview();
+}
+
+bool AiClipMixer::seekActiveDeck(int64_t targetMs)
+{
+	if (m_shuttingDown || m_playState == PlayState::IDLE ||
+	    m_playState == PlayState::RETURNING || m_standbyHoldPending) {
+		return false;
 	}
 
-	const bool autoFade = isAutoFadeTransitionLabel(m_config.clipTransition);
-	info.isAutoFade = autoFade;
-
-	obs_frontend_source_list transitions = {};
-	obs_frontend_get_transitions(&transitions);
-
-	const QString targetName = m_config.clipTransition.trimmed();
-	for (size_t i = 0; i < transitions.sources.num; ++i) {
-		obs_source_t *tr = transitions.sources.array[i];
-		if (!tr) {
-			continue;
-		}
-		const char *name = obs_source_get_name(tr);
-		const char *id = obs_source_get_id(tr);
-		const QString trName = name ? QString::fromUtf8(name).trimmed() : QString();
-		const QString trId = id ? QString::fromUtf8(id) : QString();
-		const bool fadeLike = (trId == QStringLiteral("fade_transition") ||
-				       trId == QStringLiteral("fade_to_color_transition"));
-
-		if (autoFade) {
-			if (trId == QStringLiteral("fade_transition")) {
-				info.exists = true;
-				info.isFadeLike = true;
-				info.name = trName;
-				break;
-			}
-		} else if (!trName.isEmpty() &&
-			   (trName == targetName ||
-			    QString::compare(trName, targetName, Qt::CaseInsensitive) == 0)) {
-			info.exists = true;
-			info.isFadeLike = fadeLike;
-			info.name = trName;
-			break;
-		}
+	obs_source_t *deck = activeDeckSource();
+	if (!deck) {
+		return false;
 	}
 
-	obs_frontend_source_list_free(&transitions);
-	return info;
+	const int64_t durationMs = obs_source_media_get_duration(deck);
+	if (durationMs <= 0) {
+		return false;
+	}
+
+	const int64_t maxSeekMs = std::max<int64_t>(0, durationMs - 60);
+	const int64_t clampedMs = std::clamp<int64_t>(targetMs, 0, maxSeekMs);
+	obs_source_media_set_time(deck, clampedMs);
+
+	if (m_playState == PlayState::STANDBY || m_playState == PlayState::PREVIEW_STANDBY) {
+		m_cuedSeekMs = clampedMs;
+	} else if (m_playState == PlayState::STARTING || m_playState == PlayState::CROSSFADING) {
+		markSwitchTimestamp();
+	}
+	return true;
 }
 
 bool AiClipMixer::getActiveDeckProgress(int64_t &outCurrentMs, int64_t &outDurationMs) const
@@ -243,11 +292,11 @@ bool AiClipMixer::getActiveDeckProgress(int64_t &outCurrentMs, int64_t &outDurat
 		return false;
 	}
 
-	if (m_playState == PlayState::STANDBY) {
+	if (m_playState == PlayState::STANDBY || m_playState == PlayState::PREVIEW_STANDBY) {
 		if (m_standbyHoldPending || durationMs <= 0) {
 			return false;
 		}
-		outCurrentMs = 0;
+		outCurrentMs = std::clamp<int64_t>(m_cuedSeekMs, 0, durationMs);
 		outDurationMs = durationMs;
 		return true;
 	}
@@ -312,19 +361,23 @@ void AiClipMixer::onVolmeterUpdated(
 
 void AiClipMixer::applyMediaAudioRouting()
 {
-	for (auto *deck : m_deckSource)
-		applyPlayoutRoute(deck, m_config.mediaAudioMode);
+	for(auto *deck:m_deckSource)applyPlayoutRoute(deck,m_config.mediaAudioMode);
 	applyMediaVolume();
 }
 
 void AiClipMixer::applyMediaVolume()
 {
-	const float volMul =
-		(m_config.mediaVolumeDb <= -60.0) ? 0.0f : dbToMul(m_config.mediaVolumeDb);
 	for (int i = 0; i < 2; ++i) {
-		if (m_deckSource[i]) {
-			obs_source_set_volume(m_deckSource[i], volMul);
+		if (!m_deckSource[i]) {
+			continue;
 		}
+		float volMul = 0.0f;
+		if (m_config.mediaVolumeDb > -60.0) {
+			const double totalDb = std::clamp(
+				m_config.mediaVolumeDb + m_deckGainDb[i], -60.0, 12.0);
+			volMul = dbToMul(totalDb);
+		}
+		obs_source_set_volume(m_deckSource[i], volMul);
 	}
 }
 
@@ -354,7 +407,8 @@ void AiClipMixer::setPaused(bool paused)
 {
 	if (m_shuttingDown || !isActive() ||
 	    m_playState == PlayState::RETURNING ||
-	    m_playState == PlayState::STANDBY) {
+	    m_playState == PlayState::STANDBY ||
+	    m_playState == PlayState::PREVIEW_STANDBY) {
 		return;
 	}
 	if (m_isPaused == paused) {
@@ -369,6 +423,7 @@ void AiClipMixer::setPaused(bool paused)
 	if (paused) {
 		obs_source_media_play_pause(deck, true);
 		obs_source_media_set_time(deck, 0);
+		m_cuedSeekMs = 0;
 		m_isPaused = true;
 		mt_info("[Playout] Paused and rewound to frame 0 on Deck %c",
 			m_activeIsB ? 'B' : 'A');
@@ -433,15 +488,140 @@ void AiClipMixer::destroyVolmeter()
 	m_audioHasSignal.store(false);
 }
 
+bool AiClipMixer::ensurePlayoutSceneReady()
+{
+	if (m_shuttingDown) {
+		return false;
+	}
+	return ensureInternalDecks();
+}
+
+void AiClipMixer::onPublicSceneActivateSignal(void *data, calldata_t *cd)
+{
+	Q_UNUSED(cd);
+	auto *self = static_cast<AiClipMixer *>(data);
+	if (!self || self->m_shuttingDown) {
+		return;
+	}
+	QPointer<AiClipMixer> safeSelf(self);
+	QMetaObject::invokeMethod(
+		self,
+		[safeSelf]() {
+			if (safeSelf && !safeSelf->m_shuttingDown) {
+				safeSelf->handlePublicSceneActivated();
+			}
+		},
+		Qt::QueuedConnection);
+}
+
+void AiClipMixer::onPublicSceneDeactivateSignal(void *data, calldata_t *cd)
+{
+	Q_UNUSED(cd);
+	auto *self = static_cast<AiClipMixer *>(data);
+	if (!self || self->m_shuttingDown) {
+		return;
+	}
+	QPointer<AiClipMixer> safeSelf(self);
+	QMetaObject::invokeMethod(
+		self,
+		[safeSelf]() {
+			if (safeSelf && !safeSelf->m_shuttingDown) {
+				safeSelf->handlePublicSceneDeactivated();
+			}
+		},
+		Qt::QueuedConnection);
+}
+
+void AiClipMixer::connectPublicSceneSignals(obs_source_t *publicSceneSource)
+{
+	disconnectPublicSceneSignals();
+	if (!publicSceneSource) {
+		return;
+	}
+	signal_handler_t *sh = obs_source_get_signal_handler(publicSceneSource);
+	if (sh) {
+		signal_handler_connect(sh, "activate", &AiClipMixer::onPublicSceneActivateSignal, this);
+		signal_handler_connect(sh, "deactivate", &AiClipMixer::onPublicSceneDeactivateSignal, this);
+		m_connectedPublicSceneWeak = obs_source_get_weak_source(publicSceneSource);
+	}
+}
+
+void AiClipMixer::disconnectPublicSceneSignals()
+{
+	if (!m_connectedPublicSceneWeak) {
+		return;
+	}
+	obs_source_t *src = obs_weak_source_get_source(m_connectedPublicSceneWeak);
+	if (src) {
+		signal_handler_t *sh = obs_source_get_signal_handler(src);
+		if (sh) {
+			signal_handler_disconnect(sh, "activate", &AiClipMixer::onPublicSceneActivateSignal, this);
+			signal_handler_disconnect(sh, "deactivate", &AiClipMixer::onPublicSceneDeactivateSignal, this);
+		}
+		obs_source_release(src);
+	}
+	obs_weak_source_release(m_connectedPublicSceneWeak);
+	m_connectedPublicSceneWeak = nullptr;
+}
+
+bool AiClipMixer::isPublicPlayoutSceneOnProgram() const
+{
+	if (!m_publicPlayoutScene) {
+		return false;
+	}
+	const obs_source_t *pubSrc = obs_scene_get_source(m_publicPlayoutScene);
+	if (!pubSrc) {
+		return false;
+	}
+	if (obs_source_active(pubSrc)) {
+		return true;
+	}
+	obs_source_t *cur = obs_frontend_get_current_scene();
+	const bool match = (cur == pubSrc);
+	if (cur) {
+		obs_source_release(cur);
+	}
+	return match;
+}
+
 bool AiClipMixer::ensureInternalDecks()
 {
-	if (m_deckScene[0] && m_deckScene[1] && m_deckSource[0] && m_deckSource[1]) {
+	if (m_publicPlayoutScene && m_abMixer &&
+	    m_deckScene[0] && m_deckScene[1] &&
+	    m_deckSource[0] && m_deckSource[1]) {
 		syncDeckCanvasBounds();
 		return true;
 	}
 
 	releaseInternalDecks();
 
+	// 1. Find or create the single public playout scene in OBS Scene List (for Preview & Stream Deck)
+	obs_source_t *existingSceneSrc = obs_get_source_by_name(kPublicPlayoutSceneName);
+	if (existingSceneSrc) {
+		obs_scene_t *existingScene = obs_scene_from_source(existingSceneSrc);
+		if (existingScene) {
+			m_publicPlayoutScene = obs_scene_get_ref(existingScene);
+		}
+		obs_source_release(existingSceneSrc);
+	}
+	if (!m_publicPlayoutScene) {
+		m_publicPlayoutScene = obs_scene_create(kPublicPlayoutSceneName);
+	}
+	if (!m_publicPlayoutScene) {
+		mt_error("[Playout] Failed to create or acquire public playout scene '%s'",
+			 kPublicPlayoutSceneName);
+		return false;
+	}
+
+	// 2. Create internal private fade_transition A/B mixer so multi-clip crossfades never touch OBS global transitions
+	m_abMixer = obs_source_create_private("fade_transition", "[MediaTap] 비디오 엔진", nullptr);
+	if (!m_abMixer) {
+		mt_error("[Playout] Failed to create internal fade_transition A/B mixer");
+		releaseInternalDecks();
+		return false;
+	}
+
+	// 3. Create internal private A/B deck scenes and ffmpeg_source decks
 	for (int i = 0; i < 2; ++i) {
 		m_deckScene[i] = obs_scene_create_private(kInternalSceneNames[i]);
 		if (!m_deckScene[i]) {
@@ -474,9 +654,30 @@ bool AiClipMixer::ensureInternalDecks()
 		}
 	}
 
+	obs_transition_set(m_abMixer, obs_scene_get_source(m_deckScene[0]));
+
+	// Remove any stale item with the same name before adding m_abMixer at the bottom (locked)
+	obs_sceneitem_t *staleItem =
+		obs_scene_find_source(m_publicPlayoutScene, "[MediaTap] 비디오 엔진");
+	while (staleItem) {
+		obs_sceneitem_remove(staleItem);
+		staleItem = obs_scene_find_source(m_publicPlayoutScene, "[MediaTap] 비디오 엔진");
+	}
+
+	m_abMixerItem = obs_scene_add(m_publicPlayoutScene, m_abMixer);
+	if (!m_abMixerItem) {
+		mt_error("[Playout] Failed to attach A/B mixer to public playout scene");
+		releaseInternalDecks();
+		return false;
+	}
+	obs_sceneitem_set_order(m_abMixerItem, OBS_ORDER_MOVE_BOTTOM);
+	obs_sceneitem_set_locked(m_abMixerItem, true);
+
+	connectPublicSceneSignals(obs_scene_get_source(m_publicPlayoutScene));
 	syncDeckCanvasBounds();
 	applyMediaAudioRouting();
-	mt_info("[Playout] Initialized plugin-owned internal A/B playout decks");
+	mt_info("[Playout] Initialized public playout scene '%s' + internal A/B fade mixer",
+		kPublicPlayoutSceneName);
 	return true;
 }
 
@@ -487,11 +688,25 @@ void AiClipMixer::syncDeckCanvasBounds()
 		return;
 	}
 
+	if (m_abMixer) {
+		obs_transition_set_size(m_abMixer, ovi.base_width, ovi.base_height);
+		obs_transition_set_scale_type(m_abMixer, OBS_TRANSITION_SCALE_ASPECT);
+		obs_transition_set_alignment(m_abMixer, OBS_ALIGN_CENTER);
+	}
+
 	struct vec2 pos = {0.0f, 0.0f};
 	struct vec2 bounds = {
 		static_cast<float>(ovi.base_width),
 		static_cast<float>(ovi.base_height)
 	};
+
+	if (m_abMixerItem) {
+		obs_sceneitem_set_pos(m_abMixerItem, &pos);
+		obs_sceneitem_set_bounds_type(m_abMixerItem, OBS_BOUNDS_SCALE_INNER);
+		obs_sceneitem_set_bounds_alignment(m_abMixerItem, OBS_ALIGN_CENTER);
+		obs_sceneitem_set_bounds_crop(m_abMixerItem, false);
+		obs_sceneitem_set_bounds(m_abMixerItem, &bounds);
+	}
 
 	for (int i = 0; i < 2; ++i) {
 		if (!m_deckItem[i]) {
@@ -505,60 +720,25 @@ void AiClipMixer::syncDeckCanvasBounds()
 	}
 }
 
-void AiClipMixer::clearOverlayFromDeckScenes()
-{
-	for (int i = 0; i < 2; ++i) {
-		if (m_overlayItem[i]) {
-			obs_sceneitem_remove(m_overlayItem[i]);
-			m_overlayItem[i] = nullptr;
-		}
-	}
-	m_attachedOverlayName.clear();
-}
-
-void AiClipMixer::syncOverlayOnDeckScenes()
-{
-	if (!m_deckScene[0] || !m_deckScene[1]) {
-		return;
-	}
-
-	if (isNoneLabel(m_config.overlaySource)) {
-		clearOverlayFromDeckScenes();
-		return;
-	}
-
-	if (m_attachedOverlayName != m_config.overlaySource) {
-		clearOverlayFromDeckScenes();
-
-		obs_source_t *overlaySrc =
-			obs_get_source_by_name(m_config.overlaySource.toUtf8().constData());
-		if (!overlaySrc) {
-			return;
-		}
-
-		for (int i = 0; i < 2; ++i) {
-			m_overlayItem[i] = obs_scene_add(m_deckScene[i], overlaySrc);
-			if (m_overlayItem[i]) {
-				obs_sceneitem_set_visible(m_overlayItem[i], m_config.showOverlay);
-			}
-		}
-		obs_source_release(overlaySrc);
-		m_attachedOverlayName = m_config.overlaySource;
-		return;
-	}
-
-	for (int i = 0; i < 2; ++i) {
-		if (m_overlayItem[i]) {
-			obs_sceneitem_set_visible(m_overlayItem[i], m_config.showOverlay);
-		}
-	}
-}
-
 void AiClipMixer::releaseInternalDecks()
 {
+	disconnectPublicSceneSignals();
 	disconnectMediaEnded();
 	destroyVolmeter();
-	clearOverlayFromDeckScenes();
+
+	if (m_abMixerItem) {
+		obs_sceneitem_remove(m_abMixerItem);
+		m_abMixerItem = nullptr;
+	}
+	if (m_abMixer) {
+		obs_transition_set(m_abMixer, nullptr);
+		obs_source_release(m_abMixer);
+		m_abMixer = nullptr;
+	}
+	if (m_publicPlayoutScene) {
+		obs_scene_release(m_publicPlayoutScene);
+		m_publicPlayoutScene = nullptr;
+	}
 
 	for (int i = 0; i < 2; ++i) {
 		m_deckItem[i] = nullptr;
@@ -651,8 +831,8 @@ bool AiClipMixer::loadPresets()
 
 	m_config.clipFolder = aiClipObj.value(QStringLiteral("clip_folder")).toString(m_config.clipFolder);
 	const QString savedClipTr = aiClipObj.value(QStringLiteral("clip_transition")).toString();
-	if (!savedClipTr.isEmpty() && !isKeepTransitionLabel(savedClipTr)) {
-		m_config.clipTransition = savedClipTr;
+	if (!savedClipTr.isEmpty()) {
+		m_config.clipTransition = normalizeClipTransitionMode(savedClipTr, false);
 	}
 	m_config.clipTransitionMs = std::clamp(
 		aiClipObj.value(QStringLiteral("clip_transition_ms")).toInt(m_config.clipTransitionMs),
@@ -662,6 +842,11 @@ bool AiClipMixer::loadPresets()
 	m_config.returnTransitionMs = std::clamp(
 		aiClipObj.value(QStringLiteral("return_transition_ms")).toInt(m_config.returnTransitionMs),
 		0, 5000);
+	m_config.activateDelayMs = std::clamp(
+		aiClipObj.value(QStringLiteral("activate_delay_ms")).toInt(m_config.activateDelayMs),
+		0, 1500);
+	m_config.bottomOptionsExpanded =
+		aiClipObj.value(QStringLiteral("bottom_options_expanded")).toBool(m_config.bottomOptionsExpanded);
 	m_config.endAction = aiClipObj.value(QStringLiteral("end_action")).toString(m_config.endAction);
 	m_config.playlistLoopCount = std::max(
 		0, aiClipObj.value(QStringLiteral("playlist_loop_count")).toInt(m_config.playlistLoopCount));
@@ -685,7 +870,10 @@ bool AiClipMixer::loadPresets()
 			item.durationMs = static_cast<int64_t>(
 				io.value(QStringLiteral("duration_ms")).toDouble(0.0));
 			item.repeatCount = std::max(1, io.value(QStringLiteral("repeat_count")).toInt(1));
-			item.transition = io.value(QStringLiteral("transition")).toString();
+			item.transition = normalizeClipTransitionMode(
+				io.value(QStringLiteral("transition")).toString(), true);
+			item.gainDb = std::clamp(io.value(QStringLiteral("gain_db")).toDouble(0.0), -24.0, 12.0);
+			item.enabled = io.value(QStringLiteral("enabled")).toBool(true);
 			if (!item.filePath.isEmpty()) {
 				pl.items.append(item);
 			}
@@ -693,12 +881,10 @@ bool AiClipMixer::loadPresets()
 		m_config.playlists.append(pl);
 	}
 	m_config.bgmSource = aiClipObj.value(QStringLiteral("bgm_source")).toString(m_config.bgmSource);
-	m_config.overlaySource = aiClipObj.value(QStringLiteral("overlay_source")).toString(m_config.overlaySource);
 	m_config.mediaAudioMode = aiClipObj.value(QStringLiteral("media_audio_mode")).toString(m_config.mediaAudioMode);
 	m_config.mediaVolumeDb = std::clamp(
 		aiClipObj.value(QStringLiteral("media_volume_db")).toDouble(m_config.mediaVolumeDb),
 		-60.0, 0.0);
-	m_config.showOverlay = aiClipObj.value(QStringLiteral("show_overlay")).toBool(m_config.showOverlay);
 	m_config.fullMute = aiClipObj.value(QStringLiteral("full_mute")).toBool(m_config.fullMute);
 	m_config.duckDb = aiClipObj.value(QStringLiteral("duck_db")).toDouble(m_config.duckDb);
 	m_config.fadeMs = std::max(0, aiClipObj.value(QStringLiteral("fade_ms")).toInt(m_config.fadeMs));
@@ -763,11 +949,14 @@ bool AiClipMixer::savePresets() const
 	QJsonObject aiClipObj = presetEntry.value(QStringLiteral("ai_clip")).toObject();
 
 	aiClipObj.insert(QStringLiteral("clip_folder"), m_config.clipFolder);
-	aiClipObj.insert(QStringLiteral("clip_transition"), m_config.clipTransition);
+	aiClipObj.insert(QStringLiteral("clip_transition"),
+			 normalizeClipTransitionMode(m_config.clipTransition, false));
 	aiClipObj.insert(QStringLiteral("clip_transition_ms"), m_config.clipTransitionMs);
 	aiClipObj.insert(QStringLiteral("return_scene"), m_config.returnScene);
 	aiClipObj.insert(QStringLiteral("return_transition"), m_config.returnTransition);
 	aiClipObj.insert(QStringLiteral("return_transition_ms"), m_config.returnTransitionMs);
+	aiClipObj.insert(QStringLiteral("activate_delay_ms"), m_config.activateDelayMs);
+	aiClipObj.insert(QStringLiteral("bottom_options_expanded"), m_config.bottomOptionsExpanded);
 	aiClipObj.insert(QStringLiteral("end_action"), m_config.endAction);
 	aiClipObj.insert(QStringLiteral("playlist_loop_count"), m_config.playlistLoopCount);
 	aiClipObj.insert(QStringLiteral("active_playlist"), m_config.activePlaylist);
@@ -782,7 +971,10 @@ bool AiClipMixer::savePresets() const
 			io.insert(QStringLiteral("path"), item.filePath);
 			io.insert(QStringLiteral("duration_ms"), static_cast<double>(item.durationMs));
 			io.insert(QStringLiteral("repeat_count"), item.repeatCount);
-			io.insert(QStringLiteral("transition"), item.transition);
+			io.insert(QStringLiteral("transition"),
+				  normalizeClipTransitionMode(item.transition, true));
+			io.insert(QStringLiteral("gain_db"), item.gainDb);
+			io.insert(QStringLiteral("enabled"), item.enabled);
 			itemsArr.append(io);
 		}
 		plObj.insert(QStringLiteral("items"), itemsArr);
@@ -790,10 +982,10 @@ bool AiClipMixer::savePresets() const
 	}
 	aiClipObj.insert(QStringLiteral("playlists"), plArr);
 	aiClipObj.insert(QStringLiteral("bgm_source"), m_config.bgmSource);
-	aiClipObj.insert(QStringLiteral("overlay_source"), m_config.overlaySource);
+	aiClipObj.remove(QStringLiteral("overlay_source"));
+	aiClipObj.remove(QStringLiteral("show_overlay"));
 	aiClipObj.insert(QStringLiteral("media_audio_mode"), m_config.mediaAudioMode);
 	aiClipObj.insert(QStringLiteral("media_volume_db"), m_config.mediaVolumeDb);
-	aiClipObj.insert(QStringLiteral("show_overlay"), m_config.showOverlay);
 	aiClipObj.insert(QStringLiteral("full_mute"), m_config.fullMute);
 	aiClipObj.insert(QStringLiteral("duck_db"), m_config.duckDb);
 	aiClipObj.insert(QStringLiteral("fade_ms"), m_config.fadeMs);
@@ -804,15 +996,15 @@ bool AiClipMixer::savePresets() const
 
 	const QByteArray jsonBytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
 
-	const QString dataPath = QString::fromStdString(get_data_file_path("presets.json"));
-	if (writeJsonToFile(dataPath, jsonBytes)) {
-		mt_info("Saved presets.json to data directory: %s", dataPath.toUtf8().constData());
+	const QString configPath = QString::fromStdString(get_config_file_path("presets.json"));
+	if (writeJsonToFile(configPath, jsonBytes)) {
+		mt_info("Saved presets.json to user config directory: %s", configPath.toUtf8().constData());
 		return true;
 	}
 
-	const QString configPath = QString::fromStdString(get_config_file_path("presets.json"));
-	if (writeJsonToFile(configPath, jsonBytes)) {
-		mt_info("Saved presets.json to user config fallback: %s", configPath.toUtf8().constData());
+	const QString dataPath = QString::fromStdString(get_data_file_path("presets.json"));
+	if (writeJsonToFile(dataPath, jsonBytes)) {
+		mt_info("Saved presets.json to data fallback: %s", dataPath.toUtf8().constData());
 		return true;
 	}
 
@@ -823,15 +1015,12 @@ bool AiClipMixer::savePresets() const
 void AiClipMixer::setConfig(const AiClipConfig &config, bool save)
 {
 	m_config = config;
+	m_config.clipTransition = normalizeClipTransitionMode(m_config.clipTransition, false);
+	m_config.activateDelayMs = std::clamp(m_config.activateDelayMs, 0, 1500);
 	applyMediaAudioRouting();
 	if (save) {
 		savePresets();
 	}
-}
-
-void AiClipMixer::applyOverlayVisibility()
-{
-	syncOverlayOnDeckScenes();
 }
 
 void AiClipMixer::applyTemporaryTransition(const QString &transitionName, int overrideDurationMs)
@@ -839,8 +1028,6 @@ void AiClipMixer::applyTemporaryTransition(const QString &transitionName, int ov
 	if (isKeepTransitionLabel(transitionName)) {
 		return;
 	}
-
-	const bool autoFade = isAutoFadeTransitionLabel(transitionName);
 
 	obs_frontend_source_list transitions = {};
 	obs_frontend_get_transitions(&transitions);
@@ -852,23 +1039,15 @@ void AiClipMixer::applyTemporaryTransition(const QString &transitionName, int ov
 		if (!tr) {
 			continue;
 		}
-		if (autoFade) {
-			const char *id = obs_source_get_id(tr);
-			if (id && QString::fromUtf8(id) == QStringLiteral("fade_transition")) {
-				targetTransition = tr;
-				break;
-			}
-		} else {
-			const char *name = obs_source_get_name(tr);
-			if (!name) {
-				continue;
-			}
-			const QString trName = QString::fromUtf8(name).trimmed();
-			if (trName == targetName ||
-			    QString::compare(trName, targetName, Qt::CaseInsensitive) == 0) {
-				targetTransition = tr;
-				break;
-			}
+		const char *name = obs_source_get_name(tr);
+		if (!name) {
+			continue;
+		}
+		const QString trName = QString::fromUtf8(name).trimmed();
+		if (trName == targetName ||
+		    QString::compare(trName, targetName, Qt::CaseInsensitive) == 0) {
+			targetTransition = tr;
+			break;
 		}
 	}
 
@@ -887,13 +1066,21 @@ void AiClipMixer::applyTemporaryTransition(const QString &transitionName, int ov
 			}
 		}
 
+		const char *trId = obs_source_get_id(targetTransition);
+		const QString qTrId = trId ? QString::fromUtf8(trId) : QString();
+		const bool fixedDuration = (qTrId == QStringLiteral("cut_transition") ||
+					    qTrId == QStringLiteral("obs_stinger_transition"));
+
 		obs_frontend_set_current_transition(targetTransition);
-		if (overrideDurationMs > 0) {
+		if (!fixedDuration && overrideDurationMs > 0) {
 			obs_frontend_set_transition_duration(overrideDurationMs);
 		}
-		mt_info("[Playout] Applied transition '%s' (duration=%dms)",
+		mt_info("[Playout] Applied transition '%s' (duration=%dms, fixed=%s)",
 			obs_source_get_name(targetTransition),
-			overrideDurationMs > 0 ? overrideDurationMs : obs_frontend_get_transition_duration());
+			(!fixedDuration && overrideDurationMs > 0)
+				? overrideDurationMs
+				: obs_frontend_get_transition_duration(),
+			fixedDuration ? "true" : "false");
 	} else {
 		mt_warn("[Playout] Transition not found: %s", targetName.toUtf8().constData());
 	}
@@ -909,7 +1096,8 @@ QString AiClipMixer::resolveTargetReturnScene(bool forceReturnScene) const
 			const char *pName = obs_source_get_name(preview);
 			const QString qPreview = pName ? QString::fromUtf8(pName) : QString();
 			obs_source_release(preview);
-			if (!qPreview.isEmpty()) {
+			if (!qPreview.isEmpty() &&
+			    qPreview != QString::fromUtf8(kPublicPlayoutSceneName)) {
 				return qPreview;
 			}
 		}
@@ -934,6 +1122,120 @@ bool AiClipMixer::isCurrentSceneReturnScene() const
 	const bool match = (curName && QString::fromUtf8(curName) == target);
 	obs_source_release(currentScene);
 	return match;
+}
+
+void AiClipMixer::handlePublicSceneActivated()
+{
+	if (m_shuttingDown) {
+		return;
+	}
+
+	if (m_playState == PlayState::PREVIEW_STANDBY) {
+		if (m_activateDelayPending) {
+			return;
+		}
+		if (m_config.activateDelayMs > 0 && m_activateDelayTimer) {
+			mt_info("[Playout] Stream Deck / Studio Mode transition activated '%s' -> holding frame 0 for %dms (Stinger delay)",
+				kPublicPlayoutSceneName,
+				m_config.activateDelayMs);
+			m_activateDelayPending = true;
+			startControlledAudioFadeOut();
+			m_activateDelayTimer->start(m_config.activateDelayMs);
+			return;
+		}
+		mt_info("[Playout] Stream Deck / Studio Mode transition activated '%s' onto Program -> starting cued playback",
+			kPublicPlayoutSceneName);
+		startPlaybackFromCuedDeckA();
+	}
+}
+
+void AiClipMixer::handlePublicSceneDeactivated()
+{
+	if (m_shuttingDown) {
+		return;
+	}
+	if (m_playState == PlayState::PREVIEW_STANDBY && m_activateDelayPending) {
+		mt_info("[Playout] Playout scene deactivated during activate delay; cancelling pending start and restoring audio");
+		cancelActivateDelayTimer(true);
+		return;
+	}
+	if (m_playState == PlayState::STANDBY ||
+	    m_playState == PlayState::STARTING ||
+	    m_playState == PlayState::PLAYING ||
+	    m_playState == PlayState::CROSSFADING) {
+		onExternalSceneChanged();
+	}
+}
+
+void AiClipMixer::onExternalSceneChanged()
+{
+	if (m_shuttingDown ||
+	    m_playState == PlayState::IDLE ||
+	    m_playState == PlayState::RETURNING) {
+		return;
+	}
+
+	// While waiting in Preview, switching between Camera 1 / Camera 2 on Program must NOT cancel Preview Standby!
+	if (m_playState == PlayState::PREVIEW_STANDBY) {
+		if (isPublicPlayoutSceneOnProgram()) {
+			handlePublicSceneActivated();
+		}
+		return;
+	}
+
+	obs_source_t *currentScene = obs_frontend_get_current_scene();
+	if (!currentScene) {
+		return;
+	}
+
+	const obs_source_t *pubSceneSrc =
+		m_publicPlayoutScene ? obs_scene_get_source(m_publicPlayoutScene) : nullptr;
+	const bool onPlayoutScene = (currentScene == pubSceneSrc);
+	const char *curName = obs_source_get_name(currentScene);
+	const QString switchedSceneName = curName ? QString::fromUtf8(curName) : QString();
+	obs_source_release(currentScene);
+
+	if (onPlayoutScene) {
+		return;
+	}
+
+	// Operator manually switched Program to another OBS scene -> immediately unlock host mic & exit playout cleanly
+	mt_warn("[Playout] External Program scene switch to '%s' detected during state=%d; auto-restoring audio and stopping decks",
+		switchedSceneName.toUtf8().constData(),
+		static_cast<int>(m_playState));
+
+	play_session_id_.fetch_add(1);
+	cancelActivateDelayTimer(false);
+	if (m_playoutTimer && m_playoutTimer->isActive()) {
+		m_playoutTimer->stop();
+	}
+	if (m_returnFallbackTimer && m_returnFallbackTimer->isActive()) {
+		m_returnFallbackTimer->stop();
+	}
+
+	m_pendingClipEnd = false;
+	m_pendingClipEndSession = 0;
+	next_preloaded_ = false;
+	preloaded_file_path_.clear();
+	preloaded_item_id_.clear();
+	m_returnAfterCurrent = false;
+	m_standbyHoldPending = false;
+	m_cuedSeekMs = 0;
+	resetPauseState();
+
+	disconnectMediaEnded();
+	detachVolmeter();
+	for (int i = 0; i < 2; ++i) {
+		if (m_deckSource[i]) {
+			obs_source_media_stop(m_deckSource[i]);
+			obs_source_set_muted(m_deckSource[i], false);
+		}
+	}
+
+	restoreAudioImmediate(false);
+	restoreSavedTransition();
+	setPlayState(PlayState::IDLE);
+	emit returnedToLive();
 }
 
 void AiClipMixer::onTransitionStopped()
@@ -1096,7 +1398,8 @@ void AiClipMixer::restoreSavedTransition()
 }
 
 bool AiClipMixer::updateClipSourceSettings(
-	obs_source_t *clip, const std::string &file_path, QByteArray &outNormalizedUtf8) const
+	obs_source_t *clip, const std::string &file_path, QByteArray &outNormalizedUtf8,
+	bool closeWhenInactive, bool restartOnActivate) const
 {
 	if (!clip || file_path.empty()) {
 		return false;
@@ -1117,9 +1420,9 @@ bool AiClipMixer::updateClipSourceSettings(
 		obs_data_set_bool(settings, "is_local_file", true);
 		obs_data_set_string(settings, "local_file", outNormalizedUtf8.constData());
 		obs_data_set_bool(settings, "looping", false);
-		obs_data_set_bool(settings, "restart_on_activate", true);
+		obs_data_set_bool(settings, "restart_on_activate", restartOnActivate);
 		obs_data_set_bool(settings, "clear_on_media_end", false);
-		obs_data_set_bool(settings, "close_when_inactive", true);
+		obs_data_set_bool(settings, "close_when_inactive", closeWhenInactive);
 		obs_source_update(clip, settings);
 		obs_data_release(settings);
 	}
@@ -1165,12 +1468,140 @@ void AiClipMixer::startControlledAudioFadeOut()
 	}
 }
 
-bool AiClipMixer::CueStandby(const std::string &file_path)
+bool AiClipMixer::CuePreview(const std::string &file_path, double gainDb)
 {
 	if (m_shuttingDown) {
 		return false;
 	}
-	if (m_playState != PlayState::IDLE && m_playState != PlayState::STANDBY) {
+	if (m_playState != PlayState::IDLE &&
+	    m_playState != PlayState::PREVIEW_STANDBY &&
+	    m_playState != PlayState::STANDBY) {
+		mt_warn("CuePreview ignored while active playback is running (state=%d)",
+			static_cast<int>(m_playState));
+		return false;
+	}
+	if (file_path.empty()) {
+		mt_warn("CuePreview called with empty file path");
+		return false;
+	}
+
+	// Auto-detect current Live Camera Program scene as return_scene if none configured yet
+	if (m_config.returnScene.isEmpty()) {
+		obs_source_t *curPgm = obs_frontend_get_current_scene();
+		if (curPgm) {
+			const char *cName = obs_source_get_name(curPgm);
+			const QString qCur = cName ? QString::fromUtf8(cName) : QString();
+			obs_source_release(curPgm);
+			if (!qCur.isEmpty() && qCur != QString::fromUtf8(kPublicPlayoutSceneName)) {
+				m_config.returnScene = qCur;
+			}
+		}
+	}
+
+	if (!ensureInternalDecks()) {
+		return false;
+	}
+
+	// If the playout scene is already live on Program, fall back to Program frame-0 standby
+	if (isPublicPlayoutSceneOnProgram()) {
+		return CueStandby(file_path, gainDb);
+	}
+
+	if (!obs_frontend_preview_program_mode_active()) {
+		obs_frontend_set_preview_program_mode(true);
+	}
+
+	obs_source_t *deckA = m_deckSource[0];
+	obs_scene_t *sceneA = m_deckScene[0];
+	if (!deckA || !sceneA || !m_publicPlayoutScene || !m_abMixer) {
+		return false;
+	}
+
+	m_deckGainDb[0] = std::clamp(gainDb, -24.0, 12.0);
+	obs_source_set_muted(deckA, true);
+
+	// Keep Deck A open while inactive in Preview, and do NOT destroy/re-open on activate (0ms instant start!)
+	QByteArray normalizedUtf8;
+	if (!updateClipSourceSettings(deckA, file_path, normalizedUtf8, false, false)) {
+		obs_source_set_muted(deckA, false);
+		return false;
+	}
+
+	cancelActivateDelayTimer(true);
+	play_session_id_.fetch_add(1);
+	markSwitchTimestamp();
+	m_activeIsB = false;
+	next_preloaded_ = false;
+	preloaded_file_path_.clear();
+	preloaded_item_id_.clear();
+	m_pendingClipEnd = false;
+	m_pendingClipEndSession = 0;
+	m_standbyHoldPending = true;
+	m_cuedSeekMs = 0;
+	m_isPaused = true;
+
+	disconnectMediaEnded();
+	applyMediaAudioRouting();
+	detachVolmeter();
+
+	obs_transition_set(m_abMixer, obs_scene_get_source(sceneA));
+	setPlayState(PlayState::PREVIEW_STANDBY);
+
+	// Show [MediaTap] 영상 플레이어 in OBS Preview window without touching Program or Host Mic
+	obs_frontend_set_current_preview_scene(obs_scene_get_source(m_publicPlayoutScene));
+	obs_source_media_restart(deckA);
+
+	if (!m_playoutTimer->isActive()) {
+		m_playoutTimer->start();
+	}
+
+	mt_info("[Playout] PREVIEW_STANDBY cued in OBS Preview window (Deck A, file=%s)",
+		normalizedUtf8.constData());
+	return true;
+}
+
+void AiClipMixer::CancelPreviewStandby()
+{
+	if (m_shuttingDown || m_playState != PlayState::PREVIEW_STANDBY) {
+		return;
+	}
+
+	cancelActivateDelayTimer(true);
+	play_session_id_.fetch_add(1);
+	if (m_playoutTimer && m_playoutTimer->isActive()) {
+		m_playoutTimer->stop();
+	}
+	m_standbyHoldPending = false;
+	m_cuedSeekMs = 0;
+	m_pendingClipEnd = false;
+	m_pendingClipEndSession = 0;
+	next_preloaded_ = false;
+	preloaded_file_path_.clear();
+	preloaded_item_id_.clear();
+
+	disconnectMediaEnded();
+	detachVolmeter();
+	for (int i = 0; i < 2; ++i) {
+		if (m_deckSource[i]) {
+			obs_source_media_stop(m_deckSource[i]);
+			obs_source_set_muted(m_deckSource[i], false);
+		}
+	}
+
+	resetPauseState();
+	setPlayState(PlayState::IDLE);
+	emit returnedToLive();
+	mt_info("[Playout] Cancelled PREVIEW_STANDBY without affecting Program");
+}
+
+bool AiClipMixer::CueStandby(const std::string &file_path, double gainDb)
+{
+	if (m_shuttingDown) {
+		return false;
+	}
+	if (m_playState != PlayState::IDLE &&
+	    m_playState != PlayState::STANDBY &&
+	    m_playState != PlayState::PREVIEW_STANDBY) {
 		mt_warn("CueStandby ignored while active playback is running (state=%d)",
 			static_cast<int>(m_playState));
 		return false;
@@ -1201,21 +1632,23 @@ bool AiClipMixer::CueStandby(const std::string &file_path)
 
 	obs_source_t *deckA = m_deckSource[0];
 	obs_scene_t *sceneA = m_deckScene[0];
-	if (!deckA || !sceneA) {
+	if (!deckA || !sceneA || !m_publicPlayoutScene || !m_abMixer) {
 		return false;
 	}
 
-	const bool alreadyStandby = (m_playState == PlayState::STANDBY);
+	const bool alreadyOnPgm = isPublicPlayoutSceneOnProgram();
+	m_deckGainDb[0] = std::clamp(gainDb, -24.0, 12.0);
 
 	// Temporarily mute Deck A while decoding the first frame so there is no audio blip
 	obs_source_set_muted(deckA, true);
 
 	QByteArray normalizedUtf8;
-	if (!updateClipSourceSettings(deckA, file_path, normalizedUtf8)) {
+	if (!updateClipSourceSettings(deckA, file_path, normalizedUtf8, false, false)) {
 		obs_source_set_muted(deckA, false);
 		return false;
 	}
 
+	cancelActivateDelayTimer(true);
 	play_session_id_.fetch_add(1);
 	markSwitchTimestamp();
 	m_activeIsB = false;
@@ -1225,16 +1658,17 @@ bool AiClipMixer::CueStandby(const std::string &file_path)
 	m_pendingClipEnd = false;
 	m_pendingClipEndSession = 0;
 	m_standbyHoldPending = true;
+	m_cuedSeekMs = 0;
 	m_isPaused = true;
 
 	disconnectMediaEnded();
-	syncOverlayOnDeckScenes();
 	applyMediaAudioRouting();
 	attachVolmeterToDeck(deckA);
 
+	obs_transition_set(m_abMixer, obs_scene_get_source(sceneA));
 	setPlayState(PlayState::STANDBY);
-	if (!alreadyStandby) {
-		switchToSceneSource(obs_scene_get_source(sceneA));
+	if (!alreadyOnPgm) {
+		switchToSceneSource(obs_scene_get_source(m_publicPlayoutScene));
 	}
 	obs_source_media_restart(deckA);
 
@@ -1247,16 +1681,16 @@ bool AiClipMixer::CueStandby(const std::string &file_path)
 	return true;
 }
 
-bool AiClipMixer::PlayFromStandby()
+bool AiClipMixer::startPlaybackFromCuedDeckA()
 {
-	if (m_shuttingDown || m_playState != PlayState::STANDBY) {
-		return false;
-	}
-
 	obs_source_t *deckA = m_deckSource[0];
 	if (!deckA) {
 		return false;
 	}
+
+	cancelActivateDelayTimer(false);
+	const int64_t resumeTimeMs = std::max<int64_t>(0, m_cuedSeekMs);
+	m_cuedSeekMs = 0;
 
 	const uint64_t session = play_session_id_.fetch_add(1) + 1;
 	markSwitchTimestamp();
@@ -1270,11 +1704,11 @@ bool AiClipMixer::PlayFromStandby()
 	resetPauseState();
 	setPlayState(PlayState::STARTING);
 
-	mt_info("[Playout] Stage 1 STARTING from STANDBY (session=%llu, Deck A)",
-		static_cast<unsigned long long>(session));
+	mt_info("[Playout] Stage 1 STARTING from cued Deck A (session=%llu, seek=%lldms)",
+		static_cast<unsigned long long>(session),
+		static_cast<long long>(resumeTimeMs));
 
 	startControlledAudioFadeOut();
-	syncOverlayOnDeckScenes();
 	applyMediaAudioRouting();
 	obs_source_set_muted(deckA, false);
 	attachVolmeterToDeck(deckA);
@@ -1282,7 +1716,7 @@ bool AiClipMixer::PlayFromStandby()
 
 	const enum obs_media_state curState = obs_source_media_get_state(deckA);
 	if (curState == OBS_MEDIA_STATE_PAUSED || curState == OBS_MEDIA_STATE_PLAYING) {
-		obs_source_media_set_time(deckA, 0);
+		obs_source_media_set_time(deckA, resumeTimeMs);
 		obs_source_media_play_pause(deckA, false);
 	} else {
 		obs_source_media_restart(deckA);
@@ -1294,12 +1728,51 @@ bool AiClipMixer::PlayFromStandby()
 	return true;
 }
 
-bool AiClipMixer::PlayClip(const std::string &file_path)
+bool AiClipMixer::PlayFromStandby()
 {
 	if (m_shuttingDown) {
 		return false;
 	}
-	if (m_playState == PlayState::STANDBY) {
+
+	if (m_playState == PlayState::PREVIEW_STANDBY) {
+		if (!m_publicPlayoutScene) {
+			return false;
+		}
+		obs_source_t *pubSrc = obs_scene_get_source(m_publicPlayoutScene);
+		if (obs_frontend_preview_program_mode_active()) {
+			obs_source_t *curPvw = obs_frontend_get_current_preview_scene();
+			const bool pvwMatches = (curPvw == pubSrc);
+			if (curPvw) {
+				obs_source_release(curPvw);
+			}
+			if (!pvwMatches) {
+				obs_frontend_set_current_preview_scene(pubSrc);
+			}
+			// Trigger OBS Studio Mode transition (Stinger / Cut / Fade); activate signal starts playback!
+			obs_frontend_preview_program_trigger_transition();
+			return true;
+		}
+		switchToSceneSource(pubSrc);
+		if (m_config.activateDelayMs > 0) {
+			handlePublicSceneActivated();
+			return true;
+		}
+		return startPlaybackFromCuedDeckA();
+	}
+
+	if (m_playState != PlayState::STANDBY) {
+		return false;
+	}
+
+	return startPlaybackFromCuedDeckA();
+}
+
+bool AiClipMixer::PlayClip(const std::string &file_path, double gainDb)
+{
+	if (m_shuttingDown) {
+		return false;
+	}
+	if (m_playState == PlayState::STANDBY || m_playState == PlayState::PREVIEW_STANDBY) {
 		return PlayFromStandby();
 	}
 	if (m_playState != PlayState::IDLE) {
@@ -1333,21 +1806,24 @@ bool AiClipMixer::PlayClip(const std::string &file_path)
 
 	obs_source_t *deckA = m_deckSource[0];
 	obs_scene_t *sceneA = m_deckScene[0];
-	if (!deckA || !sceneA) {
+	if (!deckA || !sceneA || !m_publicPlayoutScene || !m_abMixer) {
 		return false;
 	}
 
+	m_deckGainDb[0] = std::clamp(gainDb, -24.0, 12.0);
 	obs_source_set_muted(deckA, false);
 	QByteArray normalizedUtf8;
-	if (!updateClipSourceSettings(deckA, file_path, normalizedUtf8)) {
+	if (!updateClipSourceSettings(deckA, file_path, normalizedUtf8, false, true)) {
 		return false;
 	}
 
 	// Stage 1: IDLE -> STARTING (Hard Lock begins)
+	cancelActivateDelayTimer(false);
 	const uint64_t session = play_session_id_.fetch_add(1) + 1;
 	markSwitchTimestamp();
 	m_activeIsB = false;
 	m_standbyHoldPending = false;
+	m_cuedSeekMs = 0;
 	next_preloaded_ = false;
 	preloaded_file_path_.clear();
 	preloaded_item_id_.clear();
@@ -1356,22 +1832,17 @@ bool AiClipMixer::PlayClip(const std::string &file_path)
 	resetPauseState();
 	setPlayState(PlayState::STARTING);
 
-	mt_info("[Playout] Stage 1 STARTING (session=%llu, internal Deck A, file=%s)",
+	mt_info("[Playout] Stage 1 STARTING (session=%llu, public Playout Scene -> Deck A, file=%s)",
 		static_cast<unsigned long long>(session),
 		normalizedUtf8.constData());
 
-	// 1. Audio fade-out (full mute or duck) unless disabled
 	startControlledAudioFadeOut();
 
-	// 2. Sync optional overlay, apply media audio routing, attach volmeter, connect media_ended, switch Program to Scene A
-	syncOverlayOnDeckScenes();
 	applyMediaAudioRouting();
 	attachVolmeterToDeck(deckA);
 	connectMediaEnded(deckA);
-	applyTemporaryTransition(
-		m_config.clipTransition,
-		m_config.clipTransitionMs > 0 ? m_config.clipTransitionMs : kClipDissolveDurationMs);
-	switchToSceneSource(obs_scene_get_source(sceneA));
+	obs_transition_set(m_abMixer, obs_scene_get_source(sceneA));
+	switchToSceneSource(obs_scene_get_source(m_publicPlayoutScene));
 	obs_source_media_restart(deckA);
 
 	if (!m_playoutTimer->isActive()) {
@@ -1386,21 +1857,27 @@ bool AiClipMixer::JumpToClip(const QueuedClipInfo &clip)
 		return false;
 	}
 	if (m_playState == PlayState::IDLE || m_playState == PlayState::RETURNING) {
-		return PlayClip(clip.filePath);
+		return PlayClip(clip.filePath, clip.gainDb);
+	}
+	if (m_playState == PlayState::PREVIEW_STANDBY) {
+		return CuePreview(clip.filePath, clip.gainDb);
 	}
 	if (m_playState == PlayState::STANDBY) {
-		return CueStandby(clip.filePath);
+		return CueStandby(clip.filePath, clip.gainDb);
 	}
 
+	const int sbIdx = standbyDeckIndex();
 	obs_source_t *nextDeck = standbyDeckSource();
 	obs_scene_t *nextScene = standbyDeckScene();
-	if (!nextDeck || !nextScene) {
+	if (!nextDeck || !nextScene || !m_abMixer) {
 		return false;
 	}
 
+	m_deckGainDb[sbIdx] = std::clamp(clip.gainDb, -24.0, 12.0);
+	applyMediaVolume();
 	obs_source_set_muted(nextDeck, false);
 	QByteArray normalizedUtf8;
-	if (!updateClipSourceSettings(nextDeck, clip.filePath, normalizedUtf8)) {
+	if (!updateClipSourceSettings(nextDeck, clip.filePath, normalizedUtf8, true, true)) {
 		return false;
 	}
 
@@ -1417,19 +1894,27 @@ bool AiClipMixer::JumpToClip(const QueuedClipInfo &clip)
 	const int trMs = clip.transitionDurationMs >= 0
 				 ? clip.transitionDurationMs
 				 : m_config.clipTransitionMs;
+	const bool useCut = (trMs <= 0 || isCutClipTransition(trName));
 
-	mt_info("[Playout] Manual JumpToClip (session=%llu): Deck %c -> Deck %c (%s, tr=%s/%dms)",
+	mt_info("[Playout] Manual JumpToClip (session=%llu): Deck %c -> Deck %c (%s, internal fade=%dms)",
 		static_cast<unsigned long long>(newSession),
 		m_activeIsB ? 'B' : 'A',
 		m_activeIsB ? 'A' : 'B',
 		normalizedUtf8.constData(),
-		trName.toUtf8().constData(),
-		trMs);
+		useCut ? 0 : trMs);
 
-	applyTemporaryTransition(trName, trMs);
 	attachVolmeterToDeck(nextDeck);
 	connectMediaEnded(nextDeck);
-	switchToSceneSource(obs_scene_get_source(nextScene));
+	if (useCut) {
+		obs_transition_set(m_abMixer, obs_scene_get_source(nextScene));
+	} else {
+		obs_transition_start(m_abMixer, OBS_TRANSITION_MODE_AUTO,
+				     static_cast<uint32_t>(trMs),
+				     obs_scene_get_source(nextScene));
+	}
+	if (obs_source_media_get_state(nextDeck) != OBS_MEDIA_STATE_PLAYING) {
+		obs_source_media_restart(nextDeck);
+	}
 
 	m_activeIsB = !m_activeIsB;
 	next_preloaded_ = false;
@@ -1451,8 +1936,8 @@ void AiClipMixer::onPlayoutTimerTick()
 		return;
 	}
 
-	// Hold first frame cleanly in STANDBY once ffmpeg_source finishes initial decode
-	if (m_playState == PlayState::STANDBY) {
+	// Hold first frame cleanly in STANDBY or PREVIEW_STANDBY once ffmpeg_source finishes initial decode
+	if (m_playState == PlayState::STANDBY || m_playState == PlayState::PREVIEW_STANDBY) {
 		if (!m_standbyHoldPending) {
 			return;
 		}
@@ -1463,16 +1948,24 @@ void AiClipMixer::onPlayoutTimerTick()
 		}
 		const enum obs_media_state st = obs_source_media_get_state(deckA);
 		const int64_t dur = obs_source_media_get_duration(deckA);
+		if (st != OBS_MEDIA_STATE_PLAYING && obs_source_showing(deckA) &&
+		    msSinceLastSwitch() < 600) {
+			obs_source_media_restart(deckA);
+			return;
+		}
 		if ((st == OBS_MEDIA_STATE_PLAYING && dur > 0) ||
 		    msSinceLastSwitch() >= 2000) {
 			obs_source_media_play_pause(deckA, true);
 			obs_source_media_set_time(deckA, 0);
-			obs_source_set_muted(deckA, false);
+			// Keep muted while in PREVIEW_STANDBY; unmute only when on Program
+			const bool keepMuted = (m_playState == PlayState::PREVIEW_STANDBY);
+			obs_source_set_muted(deckA, keepMuted);
 			applyMediaVolume();
 			m_standbyHoldPending = false;
 			m_isPaused = true;
 			emit pauseStateChanged(true);
-			mt_info("[Playout] STANDBY locked at frame 0 (state=%d, dur=%lldms)",
+			mt_info("[Playout] %s locked at frame 0 (state=%d, dur=%lldms)",
+				m_playState == PlayState::PREVIEW_STANDBY ? "PREVIEW_STANDBY" : "STANDBY",
 				static_cast<int>(st), static_cast<long long>(dur));
 		}
 		return;
@@ -1511,7 +2004,7 @@ void AiClipMixer::onPlayoutTimerTick()
 	if (m_playState == PlayState::STARTING) {
 		if (mediaState == OBS_MEDIA_STATE_PLAYING &&
 		    currentMs > kConfirmPlayingMinTimeMs &&
-		    durationMs > kConfirmPlayingMinDurationMs) {
+		    durationMs > 0) {
 			mt_info("[Playout] Confirmed PLAYING on Deck %c (cur=%lldms, dur=%lldms)",
 				m_activeIsB ? 'B' : 'A',
 				static_cast<long long>(currentMs),
@@ -1595,30 +2088,44 @@ void AiClipMixer::onPlayoutTimerTick()
 		}
 	}
 
-	// Stage 3a: Strict A <-> B Crossfade trigger (PLAYING -> CROSSFADING)
-	const int64_t crossfadeLeadMs = std::clamp<int64_t>(
-		m_config.clipTransitionMs > 0 ? (m_config.clipTransitionMs + 50) : 120,
-		120, 1500);
+	// Stage 3a: Strict A <-> B Crossfade / Cut trigger (PLAYING -> CROSSFADING)
 	if (!isHardLocked() &&
 	    durationMs >= kCrossfadeMinDurationMs &&
 	    currentMs >= kCrossfadeMinTimeMs &&
-	    (durationMs - currentMs) <= crossfadeLeadMs &&
 	    m_peekNextClipCallback) {
 		const QueuedClipInfo nextClip = m_peekNextClipCallback();
 		if (nextClip.filePath.empty()) {
 			return;
 		}
 
-		obs_source_t *nextDeck = standbyDeckSource();
-		obs_scene_t *nextScene = standbyDeckScene();
-		if (!nextDeck || !nextScene) {
+		const QString trName = nextClip.transitionOverride.isEmpty()
+					       ? m_config.clipTransition
+					       : nextClip.transitionOverride;
+		const int trMs = nextClip.transitionDurationMs >= 0
+					 ? nextClip.transitionDurationMs
+					 : m_config.clipTransitionMs;
+		const bool useCut = (trMs <= 0 || isCutClipTransition(trName));
+		const int64_t crossfadeLeadMs = useCut
+			? 100
+			: std::clamp<int64_t>(trMs + 50, 120, 1500);
+		if ((durationMs - currentMs) > crossfadeLeadMs) {
 			return;
 		}
 
-		// Ensure Standby Deck has the exact latest target file
+		const int sbIdx = standbyDeckIndex();
+		obs_source_t *nextDeck = standbyDeckSource();
+		obs_scene_t *nextScene = standbyDeckScene();
+		if (!nextDeck || !nextScene || !m_abMixer) {
+			return;
+		}
+
+		// Ensure Standby Deck has the exact latest target file and per-clip volume gain
+		m_deckGainDb[sbIdx] = std::clamp(nextClip.gainDb, -24.0, 12.0);
+		applyMediaVolume();
+		obs_source_set_muted(nextDeck, false);
 		if (!next_preloaded_ || preloaded_file_path_ != nextClip.filePath) {
 			QByteArray normalizedUtf8;
-			if (!updateClipSourceSettings(nextDeck, nextClip.filePath, normalizedUtf8)) {
+			if (!updateClipSourceSettings(nextDeck, nextClip.filePath, normalizedUtf8, true, true)) {
 				return;
 			}
 		}
@@ -1631,36 +2138,34 @@ void AiClipMixer::onPlayoutTimerTick()
 		resetPauseState();
 		setPlayState(PlayState::CROSSFADING);
 
-		const QString trName = nextClip.transitionOverride.isEmpty()
-					       ? m_config.clipTransition
-					       : nextClip.transitionOverride;
-		const int trMs = nextClip.transitionDurationMs >= 0
-					 ? nextClip.transitionDurationMs
-					 : m_config.clipTransitionMs;
-
-		mt_info("[Playout] Stage 3 CROSSFADING (session=%llu): Deck %c -> Deck %c (rem=%lldms, tr=%s/%dms)",
+		mt_info("[Playout] Stage 3 Internal CROSSFADING (session=%llu): Deck %c -> Deck %c (rem=%lldms, fade=%dms)",
 			static_cast<unsigned long long>(newSession),
 			m_activeIsB ? 'B' : 'A',
 			m_activeIsB ? 'A' : 'B',
 			static_cast<long long>(durationMs - currentMs),
-			trName.toUtf8().constData(),
-			trMs);
+			useCut ? 0 : trMs);
 
-		// 2. Apply transition, attach volmeter & rebind media_ended strictly to new Active Deck
-		applyTemporaryTransition(trName, trMs);
+		// 2. Crossfade internally inside m_abMixer without touching OBS global transition or Preview scene!
 		attachVolmeterToDeck(nextDeck);
 		connectMediaEnded(nextDeck);
+		if (useCut) {
+			obs_transition_set(m_abMixer, obs_scene_get_source(nextScene));
+		} else {
+			obs_transition_start(m_abMixer, OBS_TRANSITION_MODE_AUTO,
+					     static_cast<uint32_t>(trMs),
+					     obs_scene_get_source(nextScene));
+		}
+		if (obs_source_media_get_state(nextDeck) != OBS_MEDIA_STATE_PLAYING) {
+			obs_source_media_restart(nextDeck);
+		}
 
-		// 3. Switch Program directly to Standby private scene (Studio-Mode safe; restart_on_activate starts playback)
-		switchToSceneSource(obs_scene_get_source(nextScene));
-
-		// 4. Swap Active/Standby flags and clear preload state
+		// 3. Swap Active/Standby flags and clear preload state
 		m_activeIsB = !m_activeIsB;
 		next_preloaded_ = false;
 		preloaded_file_path_.clear();
 		preloaded_item_id_.clear();
 
-		// 5. Commit queue advance in Dock UI
+		// 4. Commit queue advance in Dock UI
 		if (m_commitNextClipCallback) {
 			m_commitNextClipCallback(nextClip.itemId);
 		}
@@ -1761,6 +2266,9 @@ void AiClipMixer::handleActiveClipEnded()
 			if (deck) {
 				QByteArray normalizedUtf8;
 				if (updateClipSourceSettings(deck, nextClip.filePath, normalizedUtf8)) {
+					m_deckGainDb[activeDeckIndex()] =
+						std::clamp(nextClip.gainDb, -24.0, 12.0);
+					applyMediaVolume();
 					play_session_id_.fetch_add(1);
 					markSwitchTimestamp();
 					next_preloaded_ = false;
@@ -1809,12 +2317,14 @@ void AiClipMixer::beginReturnToLive(bool forceUnmuteIfIdle, bool forceReturnScen
 
 	m_activeReturnTargetScene = resolveTargetReturnScene(forceReturnScene);
 
+	cancelActivateDelayTimer(false);
 	play_session_id_.fetch_add(1);
 	markSwitchTimestamp();
 	m_pendingClipEnd = false;
 	m_pendingClipEndSession = 0;
 	m_returnRetryCount = 0;
 	m_standbyHoldPending = false;
+	m_cuedSeekMs = 0;
 	resetPauseState();
 	setPlayState(PlayState::RETURNING);
 
@@ -1913,6 +2423,11 @@ void AiClipMixer::completeReturnToLive()
 void AiClipMixer::returnImmediately()
 {
 	if (m_shuttingDown || !isActive() || m_playState == PlayState::RETURNING) {
+		return;
+	}
+
+	if (m_playState == PlayState::PREVIEW_STANDBY) {
+		CancelPreviewStandby();
 		return;
 	}
 

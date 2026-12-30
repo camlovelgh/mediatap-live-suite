@@ -3,6 +3,7 @@
 #include <QSet>
 #include <QWidget>
 #include <obs-frontend-api.h>
+#include <obs-hotkey.h>
 #include <string>
 
 #include "modules/ai-clip-mixer.hpp"
@@ -11,12 +12,16 @@ class QBoxLayout;
 class QResizeEvent;
 class QCheckBox;
 class QComboBox;
+class QDragEnterEvent;
+class QDropEvent;
 class QLabel;
+class QMimeData;
 class QProgressBar;
 class QPushButton;
 class QSlider;
 class QSpinBox;
 class QTableWidget;
+class QTableWidgetItem;
 class QTimer;
 
 namespace mediatap {
@@ -34,12 +39,14 @@ public:
 
 protected:
 	void resizeEvent(QResizeEvent *event) override;
+	void dragEnterEvent(QDragEnterEvent *event) override;
+	void dropEvent(QDropEvent *event) override;
 
 public slots:
 	void refreshLists();
 
 private slots:
-	void onSmartLoupeToggled();
+	void onStandbyCueClicked();
 	void onPlayClicked();
 	void onPauseResumeClicked();
 	void onStopReturnClicked();
@@ -50,6 +57,8 @@ private slots:
 	void onPlaylistSelected(int index);
 	void onNewPlaylistClicked();
 	void onDeletePlaylistClicked();
+	void onExportPlaylistsClicked();
+	void onImportPlaylistsClicked();
 
 	void onAddFilesClicked();
 	void onAddFolderClicked();
@@ -58,7 +67,10 @@ private slots:
 	void onMoveDownClicked();
 	void onDuplicateClipClicked();
 	void onEditClipClicked();
+	void onHeaderSectionClicked(int logicalIndex);
+	void onTableItemChanged(QTableWidgetItem *item);
 	void onTableCellDoubleClicked(int row, int column);
+	void onTableContextMenuRequested(const QPoint &pos);
 
 	void onReturnAfterCurrentToggled(bool checked);
 	void onPlayStateChanged(mediatap::AiClipMixer::PlayState state);
@@ -75,17 +87,27 @@ private:
 	};
 
 	static void onFrontendEvent(enum obs_frontend_event event, void *data);
+	static void onFrontendSave(obs_data_t *save_data, bool saving, void *private_data);
 	static int64_t probeMediaDurationMs(const QString &filePath);
+	static bool isSupportedVideoFile(const QString &filePath);
 	static QString formatHms(int64_t ms);
 	static QString formatMsShort(int64_t ms);
 
 	void setupUi();
 	void updateDockLayout(int width);
-	QBoxLayout *m_workspaceLayout = nullptr;
-	QBoxLayout *m_headlineLayout = nullptr;
-	QWidget *m_playlistPane = nullptr;
-	QWidget *m_operationsPane = nullptr;
-	bool m_compactLayout = false;
+	QBoxLayout *m_workspaceLayout=nullptr, *m_headlineLayout=nullptr;
+	QWidget *m_playlistPane=nullptr, *m_operationsPane=nullptr;
+	QComboBox *m_sceneTargets=nullptr;
+	bool m_compactLayout=false, m_sceneSourceSelected=false;
+	void registerHotkeys();
+	void unregisterHotkeys();
+	void updateMonitoringDeviceLabel();
+	bool canAcceptExternalDrop(const QMimeData *mimeData) const;
+	void handleExternalFileDrop(QDropEvent *event);
+	void appendVideoFiles(const QStringList &filePaths);
+	void movePlaylistRow(int fromRow, int targetRow);
+	void openClipFileLocation(int row);
+	bool isRowPlayable(int row) const;
 	void applyDockStyleSheet();
 	void loadPlaylistsFromConfig();
 	void saveCurrentPlaylistToConfig(bool writeDisk);
@@ -94,6 +116,8 @@ private:
 	void updateRuntimeTotals(int64_t activeCurrentMs = 0, int64_t activeDurationMs = 0);
 	void updateNextClipLabel();
 	void updateModeHintLabel();
+	void updateBottomOptionsToggleText();
+	void updateTransitionSpinBoxStates();
 	void updateMediaVolumeLabel(double db);
 	void syncConfigFromUi(bool save);
 	void resetMonitorUi();
@@ -104,10 +128,12 @@ private:
 	QueuedClipInfo buildClipInfoForRow(int row) const;
 	QueuedClipInfo peekNextClipForQueue() const;
 	void commitNextClip(const QString &itemId);
+	void cuePreviewAtRow(int row);
 	void startPlaybackAtRow(int row);
 
 	// Top header
 	QComboBox *m_playlistCombo = nullptr;
+	QPushButton *m_quickEmergencyButton = nullptr;
 	QPushButton *m_settingsToggleButton = nullptr;
 
 	// ON AIR monitor card
@@ -123,11 +149,12 @@ private:
 	AudioMeterBar *m_audioMeterBar = nullptr;
 	QLabel *m_audioPeakLabel = nullptr;
 
-	// 5-button transport bar
-	QPushButton *m_prevButton = nullptr;
+	// 2-row broadcast control bar
+	QPushButton *m_standbyCueButton = nullptr;
 	QPushButton *m_videoCueButton = nullptr;
-	QPushButton *m_pauseResumeButton = nullptr;
 	QPushButton *m_returnNowButton = nullptr;
+	QPushButton *m_prevButton = nullptr;
+	QPushButton *m_pauseResumeButton = nullptr;
 	QPushButton *m_nextButton = nullptr;
 
 	// Pre-play audio strip
@@ -144,7 +171,9 @@ private:
 	QPushButton *m_duplicateClipButton = nullptr;
 	QPushButton *m_editClipButton = nullptr;
 
-	// Bottom 4-row playout settings
+	// Bottom 4-row playout settings (collapsible)
+	QPushButton *m_bottomOptionsToggleBtn = nullptr;
+	QWidget *m_bottomOptionsPanel = nullptr;
 	QComboBox *m_totalLoopCombo = nullptr;
 	QLabel *m_loopProgressLabel = nullptr;
 	QComboBox *m_clipTransitionCombo = nullptr;
@@ -157,17 +186,18 @@ private:
 	QLabel *m_totalDurationLabel = nullptr;
 	QLabel *m_totalRemainingLabel = nullptr;
 
-	// Collapsible settings drawer (gear button)
+	// Collapsible settings drawer
 	QWidget *m_settingsPanel = nullptr;
 	QComboBox *m_returnSceneCombo = nullptr;
 	QComboBox *m_bgmSourceCombo = nullptr;
+	QSpinBox *m_activateDelaySpin = nullptr;
 	QCheckBox *m_fullMuteCheckBox = nullptr;
-	QComboBox *m_overlaySourceCombo = nullptr;
-	QCheckBox *m_showOverlayCheckBox = nullptr;
+	QLabel *m_paDeviceLabel = nullptr;
+	QPushButton *m_newPlaylistBtn = nullptr;
+	QPushButton *m_delPlaylistBtn = nullptr;
+	QPushButton *m_exportPlaylistsBtn = nullptr;
+	QPushButton *m_importPlaylistsBtn = nullptr;
 	QPushButton *m_returnAfterCurrentButton = nullptr;
-	QPushButton *m_refreshButton = nullptr;
-	QPushButton *m_emergencyRecoverButton = nullptr;
-	QPushButton *m_smartLoupeButton = nullptr;
 	QLabel *m_modeHintLabel = nullptr;
 
 	QTimer *m_countdownTimer = nullptr;
@@ -179,9 +209,13 @@ private:
 	QString m_playingItemId;
 	int m_currentClipRepeatIndex = 1;
 	int m_currentPlaylistLoopIndex = 1;
-	bool m_smartLoupeActive = false;
+	obs_hotkey_id m_hkCueStandby = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id m_hkPlayStart = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id m_hkPauseToggle = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id m_hkReturnNow = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id m_hkNextClip = OBS_INVALID_HOTKEY_ID;
+	obs_hotkey_id m_hkEmergency = OBS_INVALID_HOTKEY_ID;
 	bool m_shuttingDown = false;
-	bool m_sceneSourceSelected = false;
 };
 
 } // namespace mediatap

@@ -4,6 +4,8 @@
 #include <atomic>
 #include <memory>
 #include <QSet>
+#include <QCoreApplication>
+#include <QTimer>
 #include <util/platform.h>
 #include <QMutex>
 #include <graphics/vec4.h>
@@ -11,6 +13,8 @@
 #include <cmath>
 #include <QFileInfo>
 namespace mediatap {
+static std::atomic<uint64_t> programEpoch{0};
+static void requestReturn(obs_source_t *source, const std::shared_ptr<std::atomic<uint64_t>> &ticket);
 static_assert(LIBOBS_API_MAJOR_VER == 33);
 
 enum Load { Idle, Loading, VideoReady, Delayed, Failed };
@@ -26,8 +30,13 @@ struct Player {
     bool attempted=false;
     int deck=0, swaps=0;
     obs_source_t *owner, *child;
-    QStringList paths;
-    Repeats repeats;
+    QStringList paths, ids, pendingPaths, pendingIds;
+    QString displayedPath,displayedId;
+    QList<double> gains,pendingGains;
+    std::atomic<float> clipGain{1.f};
+    Repeats repeats, pendingRepeats;
+    bool pending=false;
+    std::shared_ptr<std::atomic<uint64_t>> ticket=std::make_shared<std::atomic<uint64_t>>(0);
     std::atomic<qint64> play{1},round{1};
     std::atomic<int> index{},state{},width{},height{};
     std::atomic<int64_t> time{},duration{};
@@ -57,18 +66,20 @@ static void capture(void *data, obs_source_t *, const audio_data *in, bool muted
     const auto duration=read_value(p->duration);
     const auto position=read_value(p->time);
     const auto half=qMin<qint64>(read_value(p->fadeMs)/2,duration/2);
+    const auto clipGain=p->clipGain.load();
     std::array<QList<float>,MAX_AV_PLANES> faded;
     for(unsigned i=0;i<MAX_AV_PLANES;i++){
         out.data[i]=in->data[i];
-        if(!in->data[i]||half<=0||!out.samples_per_sec)continue;
-        if(position>=half && position+qint64(out.frames)*1000/out.samples_per_sec<=duration-half)continue;
+        if(!in->data[i]||!out.samples_per_sec)continue;
+        const bool applyFade=half>0&&(position<half || (read_value(p->fadeOut)&&position+qint64(out.frames)*1000/out.samples_per_sec>duration-half));
+        if(!applyFade&&clipGain==1.f)continue;
         auto samples=reinterpret_cast<const float*>(in->data[i]);
         auto &buffer=faded[i];
         buffer.resize(out.frames);
         for(uint32_t j=0;j<out.frames;++j){
             auto t=position+qint64(j)*1000/out.samples_per_sec;
-            auto gain=float(qBound(0LL,(read_value(p->fadeOut)?qMin(t,duration-t):t),half))/float(half);
-            buffer[j]=samples[j]*gain;
+            auto gain=applyFade?float(qBound(0LL,(read_value(p->fadeOut)?qMin(t,duration-t):t),half))/float(half):1.f;
+            buffer[j]=samples[j]*gain*clipGain;
         }
         out.data[i]=reinterpret_cast<const uint8_t*>(buffer.constData());
     }
@@ -150,6 +161,10 @@ static void prepare(Player *p,int index,qint64 play=1,qint64 round=1)
     write_value(p->play,play);
     write_value(p->round,round);
     write_value(p->index,index);
+    p->displayedPath=p->paths.value(index);
+    p->displayedId=p->ids.value(index);
+    const auto db=p->gains.value(index);
+    p->clipGain.store(float(std::pow(10.0,qBound(-24.0,std::isfinite(db)?db:0.0,12.0)/20.0)));
     Cursor next{index,play,round};
     write_value(p->fadeOut,next.advance(p->repeats));
     p->started=false;
@@ -168,14 +183,56 @@ static void prepare(Player *p,int index,qint64 play=1,qint64 round=1)
     if (!p->child) {write_value(p->state,OBS_MEDIA_STATE_ERROR); return;}
     obs_source_add_audio_capture_callback(p->child,capture,p);
 }
+static void acceptPending(Player *p){
+    if(!p->pending)return;
+    p->paths=std::move(p->pendingPaths);
+    p->ids=std::move(p->pendingIds);
+    p->gains=std::move(p->pendingGains);
+    p->repeats=std::move(p->pendingRepeats);
+    p->pending=false;
+}
+static bool nextAfterEdit(Player *p,Cursor &next){
+    if(!p->pending)return next.advance(p->repeats);
+    const auto previousIds=p->ids;
+    const auto currentId=previousIds.value(next.index);
+    const auto oldIndex=next.index;
+    acceptPending(p);
+    if(p->paths.empty())return false;
+    const int moved=p->ids.indexOf(currentId);
+    if(moved>=0){
+        next.index=moved;
+        return next.advance(p->repeats);
+    }
+    // The removed item finishes playing. Continue after the nearest retained predecessor.
+    int previous=-1;
+    for(int i=oldIndex-1;i>=0&&previous<0;--i)previous=p->ids.indexOf(previousIds.value(i));
+    next.index=previous+1;
+    next.play=1;
+    if(next.index<p->paths.size())return true;
+    if(p->repeats.rounds&&next.round>=p->repeats.rounds)return false;
+    next.index=0;
+    ++next.round;
+    return true;
+}
+
 static void update(void *data,obs_data_t *cfg)
 {
     auto p=(Player*)data;
     QMutexLocker guard(&p->lock);
+    ++*p->ticket;
     discard(p);
 
     write_value(p->fadeMs,qBound(0,int(obs_data_get_int(cfg,"fade_ms")),5000));
-    p->paths=playlist(cfg,&p->repeats);
+    p->pendingIds.clear();
+    p->pendingGains.clear();
+    p->pendingPaths=playlist(cfg,&p->pendingRepeats,&p->pendingIds,&p->pendingGains);
+    p->pending=true;
+    auto current=state(p);
+    if(current==OBS_MEDIA_STATE_PLAYING||current==OBS_MEDIA_STATE_PAUSED){
+        // Never replace the decoder while the current item is on air.
+        return;
+    }
+    acceptPending(p);
     prepare(p,0);
 }
 static void *create(obs_data_t *cfg,obs_source_t *owner)
@@ -191,8 +248,13 @@ static void *create(obs_data_t *cfg,obs_source_t *owner)
         calldata_set_int(cd,"queued",p->standby?p->queued.index:-1);
         calldata_set_int(cd,"swaps",p->swaps);
     },p);
-    proc_handler_add(obs_source_get_proc_handler(owner),"void sj_status(out int index, out int play, out int round, out int peak)",[](void *data,calldata_t *cd){
-        calldata_set_int(cd,"peak",((Player*)data)->peak.exchange(0));
+    proc_handler_add(obs_source_get_proc_handler(owner),"void sj_status(out int index, out int play, out int round, out int peak, out bool pending, out string item, out string path)",[](void *data,calldata_t *cd){
+        auto p=(Player*)data;
+        QMutexLocker guard(&p->lock);
+        calldata_set_bool(cd,"pending",p->pending);
+        calldata_set_string(cd,"item",p->displayedId.toUtf8().constData());
+        calldata_set_string(cd,"path",p->displayedPath.toUtf8().constData());
+        calldata_set_int(cd,"peak",p->peak.exchange(0));
         calldata_set_int(cd,"play",read_value(((Player*)data)->play));
         calldata_set_int(cd,"round",read_value(((Player*)data)->round));
         calldata_set_int(cd,"index",read_value(((Player*)data)->index));
@@ -226,6 +288,7 @@ static void play_pause(void *data,bool pause)
         write_value(p->state,OBS_MEDIA_STATE_PAUSED);
         obs_source_media_play_pause(p->child,true);
     } else if (old!=OBS_MEDIA_STATE_PLAYING) {
+        ++*p->ticket;
 
         p->startRequest=os_gettime_ns();
         write_value(p->resync,true);
@@ -240,7 +303,10 @@ static void stop(void *data)
     auto p=(Player*)data;
     QMutexLocker guard(&p->lock);
 
-    if (p->index || p->play!=1 || p->round!=1 || state(p)!=OBS_MEDIA_STATE_STOPPED) prepare(p,0);
+    ++*p->ticket;
+    const bool changed=p->pending;
+    acceptPending(p);
+    if (changed || p->index || p->play!=1 || p->round!=1 || state(p)!=OBS_MEDIA_STATE_STOPPED) prepare(p,0);
 }
 static void restart(void *data)
 {
@@ -254,6 +320,19 @@ static void step(Player *p,int delta)
 {
     QMutexLocker guard(&p->lock);
 
+    ++*p->ticket;
+    if(p->pending){
+        if(delta>0){
+            Cursor next{p->index,p->play,p->round};
+            p->play=p->repeats.items.value(next.index,1);
+            next.play=p->play;
+            const bool playing=state(p)==OBS_MEDIA_STATE_PLAYING;
+            if(!nextAfterEdit(p,next)){stop(p);return;}
+            prepare(p,next.index,1,next.round);
+            if(playing)play_pause(p,false);
+        }
+        return;
+    }
     int target=p->index+delta;
     if (target<0) return;
     if (target>=p->paths.size()) {stop(p); return;}
@@ -276,7 +355,7 @@ static void tick(void *data,float)
         if (!p->started && actual==OBS_MEDIA_STATE_PLAYING && (obs_source_get_width(child) || obs_source_media_get_time(child)>0)){
             p->started=true;
             // Keep the decoder's displayed texture at EOF. Preload still uses clear-on-end.
-            if(!read_value(p->fadeOut)){
+            {
                 auto cfg=obs_data_create();
                 obs_data_set_bool(cfg,"clear_on_media_end",false);
                 obs_source_update(child,cfg);
@@ -288,7 +367,7 @@ static void tick(void *data,float)
             actual=OBS_MEDIA_STATE_ERROR;
         if (actual==OBS_MEDIA_STATE_ENDED) {
             Cursor next{p->index,p->play,p->round};
-            if(next.advance(p->repeats)){
+            if(nextAfterEdit(p,next)){
                 prepare(p,next.index,next.play,next.round);
                 play_pause(p,false);
             }
@@ -297,6 +376,7 @@ static void tick(void *data,float)
                 write_value(p->time,read_value(p->duration));
                 discard(p);
                 obs_source_media_ended(p->owner);
+                requestReturn(p->owner,p->ticket);
             }
             return;
         }
@@ -310,7 +390,7 @@ static void tick(void *data,float)
         write_value(p->time,obs_source_media_get_time(child));
     }
     write_value(p->duration,obs_source_media_get_duration(child));
-    preload(p);
+    if(!p->pending)preload(p);
     if (obs_source_get_width(child)) {
         write_value(p->width,obs_source_get_width(child));
         write_value(p->height,obs_source_get_height(child));
@@ -346,8 +426,52 @@ static void collectPlayers(obs_scene_t *scene,QSet<QString> &ids,QSet<obs_scene_
     },&context);
 }
 static QString previousProgram,preparedPreview;
+static obs_weak_source_t *savedTransition=nullptr,*temporaryTransition=nullptr;
+static int savedDuration=0,temporaryDuration=0;
+static void restoreReturnTransition(){
+    if(!savedTransition)return;
+    Source old(obs_weak_source_get_source(savedTransition),obs_source_release);
+    Source applied(obs_weak_source_get_source(temporaryTransition),obs_source_release);
+    Source current(obs_frontend_get_current_transition(),obs_source_release);
+    const int duration=obs_frontend_get_transition_duration();
+    obs_weak_source_release(savedTransition);
+    obs_weak_source_release(temporaryTransition);
+    savedTransition=temporaryTransition=nullptr;
+    if(old&&applied&&current.get()==applied.get()&&duration==temporaryDuration){
+        obs_frontend_set_current_transition(old.get());
+        obs_frontend_set_transition_duration(savedDuration);
+    }
+}
+static void chooseReturnTransition(const QString &name,int ms){
+    if(name.isEmpty()||savedTransition)return;
+    const bool automatic=name=="[자동 페이드]";
+    obs_frontend_source_list list{};
+    obs_frontend_get_transitions(&list);
+    Source previous(obs_frontend_get_current_transition(),obs_source_release);
+    for(size_t i=0;previous&&i<list.sources.num;++i){
+        auto item=list.sources.array[i];
+        const bool match=automatic?!strcmp(obs_source_get_id(item),"fade_transition"):
+            name==QString::fromUtf8(obs_source_get_name(item));
+        if(!match)continue;
+        savedDuration=obs_frontend_get_transition_duration();
+        temporaryDuration=automatic?qBound(50,ms,5000):savedDuration;
+        savedTransition=obs_source_get_weak_source(previous.get());
+        temporaryTransition=obs_source_get_weak_source(item);
+        obs_frontend_set_current_transition(item);
+        if(automatic)obs_frontend_set_transition_duration(temporaryDuration);
+        break;
+    }
+    obs_frontend_source_list_free(&list);
+}
 static QSet<QString> previousPlayers;
 static void onFrontendEvent(enum obs_frontend_event event,void *){
+    switch(event){
+    case OBS_FRONTEND_EVENT_TRANSITION_STOPPED: ++programEpoch;restoreReturnTransition();break;
+    case OBS_FRONTEND_EVENT_SCENE_CHANGED:
+    case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING:
+    case OBS_FRONTEND_EVENT_EXIT: ++programEpoch;break;
+    default:break;
+    }
     switch(event){
     case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING:
     case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CLEANUP:
@@ -374,20 +498,43 @@ static void onFrontendEvent(enum obs_frontend_event event,void *){
        preparedPreview==programId&&programId!=previousProgram){
         for(const auto &id:players-previousPlayers){
             Source source(obs_get_source_by_uuid(id.toUtf8().constData()),obs_source_release);
-            if(source&&obs_source_media_get_state(source.get())==OBS_MEDIA_STATE_STOPPED)
-                obs_source_media_play_pause(source.get(),false);
+            if(!source||obs_source_media_get_state(source.get())!=OBS_MEDIA_STATE_STOPPED)continue;
+            auto cfg=obs_source_get_settings(source.get());
+            const auto delay=qBound(0,int(obs_data_get_int(cfg,"cue_delay_ms")),1500);
+            obs_data_release(cfg);
+            if(!delay){obs_source_media_play_pause(source.get(),false);continue;}
+            auto app=QCoreApplication::instance();
+            if(!app)continue;
+            QTimer::singleShot(delay,app,[id,programId]{
+                Source program(obs_frontend_get_current_scene(),obs_source_release);
+                if(sceneId(program.get())!=programId)return;
+                Source source(obs_get_source_by_uuid(id.toUtf8().constData()),obs_source_release);
+                if(source&&obs_source_active(source.get())&&obs_source_media_get_state(source.get())==OBS_MEDIA_STATE_STOPPED)
+                    obs_source_media_play_pause(source.get(),false);
+            });
         }
     }
     previousProgram=programId;
     preparedPreview=sceneId(preview.get())!=programId?sceneId(preview.get()):QString();
     previousPlayers=players;
 }
-void stopScenePlayout(){obs_frontend_remove_event_callback(onFrontendEvent,nullptr);}
-void applyPlayoutRoute(obs_source_t *source,const QString &mode){
+void stopScenePlayout(){++programEpoch;restoreReturnTransition();obs_frontend_remove_event_callback(onFrontendEvent,nullptr);}
+obs_source_t *findRouterFilter(obs_source_t *source){
+    obs_source_t *found=nullptr;
+    if(source)obs_source_enum_filters(source,[](obs_source_t*,obs_source_t *item,void *opaque){
+        auto &result=*static_cast<obs_source_t**>(opaque);
+        if(!result&&!strcmp(obs_source_get_id(item),"sj_audio_router_send"))
+            result=obs_source_get_ref(item);
+    },&found);
+    return found;
+}
+
+void applyPlayoutRoute(obs_source_t *source,const QString &mode,bool routerOwnsPa){
     if(!source)return;
     auto settings=obs_source_get_settings(source);
     const uint32_t current=obs_source_get_audio_mixers(source);
-    const bool paOnly=mode=="pa_only";
+    Source router(routerOwnsPa?findRouterFilter(source):nullptr,obs_source_release);
+    const bool paOnly=mode=="pa_only"&&(!routerOwnsPa||bool(router));
     if(paOnly&&current){
         obs_data_set_int(settings,"mediatap_previous_tracks",current);
         obs_source_set_audio_mixers(source,0);
@@ -395,9 +542,45 @@ void applyPlayoutRoute(obs_source_t *source,const QString &mode){
         obs_source_set_audio_mixers(source,uint32_t(obs_data_get_int(settings,"mediatap_previous_tracks")));
         obs_data_unset_user_value(settings,"mediatap_previous_tracks");
     }
-    obs_source_set_monitoring_enabled(source,mode!="output_only");
+    obs_source_set_monitoring_enabled(source,!routerOwnsPa&&mode!="output_only");
     obs_data_release(settings);
 }
+static void requestReturn(obs_source_t *owner, const std::shared_ptr<std::atomic<uint64_t>> &ticket){
+    auto app=QCoreApplication::instance();
+    if(!app||!obs_source_active(owner))return;
+    auto cfg=obs_source_get_settings(owner);
+    const auto mode=QString::fromUtf8(obs_data_get_string(cfg,"end_mode"));
+    const auto targetId=QByteArray(obs_data_get_string(cfg,"return_uuid"));
+    const auto effect=QString::fromUtf8(obs_data_get_string(cfg,"return_transition"));
+    const auto ms=int(obs_data_get_int(cfg,"return_ms"));
+    obs_data_release(cfg);
+    if(mode!="return_scene"&&mode!="preview_scene")return;
+    auto weak=std::shared_ptr<obs_weak_source_t>(obs_source_get_weak_source(owner),obs_weak_source_release);
+    const auto run=ticket->load(),epoch=programEpoch.load();
+    QMetaObject::invokeMethod(app,[weak,ticket,run,epoch,mode,targetId,effect,ms]{
+        if(ticket->load()!=run||programEpoch.load()!=epoch)return;
+        Source owner(obs_weak_source_get_source(weak.get()),obs_source_release);
+        if(!owner||obs_source_removed(owner.get())||obs_source_media_get_state(owner.get())!=OBS_MEDIA_STATE_ENDED)return;
+        Source program(obs_frontend_get_current_scene(),obs_source_release);
+        QSet<QString> ids;
+        QSet<obs_scene_t*> visited;
+        if(program)collectPlayers(obs_scene_from_source(program.get()),ids,visited);
+        if(!ids.contains(sceneId(owner.get())))return;
+        const bool studio=obs_frontend_preview_program_mode_active();
+        Source target(mode=="preview_scene"?(studio?obs_frontend_get_current_preview_scene():nullptr):
+                      (targetId.isEmpty()?nullptr:obs_get_source_by_uuid(targetId.constData())),obs_source_release);
+        if(!target||target.get()==program.get()||!obs_scene_from_source(target.get())){
+            blog(LOG_WARNING,"[MediaTap Playout] Return scene unavailable; holding final frame");
+            return;
+        }
+        chooseReturnTransition(effect,ms>0?ms:1000);
+        if(studio){
+            if(mode=="return_scene")obs_frontend_set_current_preview_scene(target.get());
+            obs_frontend_preview_program_trigger_transition();
+        }else obs_frontend_set_current_scene(target.get());
+    },Qt::QueuedConnection);
+}
+
 static obs_source_info info{};
 void registerScenePlayout()
 {
@@ -409,7 +592,7 @@ void registerScenePlayout()
     info.destroy=destroy;
     info.update=update;
     info.get_properties=properties;
-    info.get_defaults=[](obs_data_t *cfg){obs_data_set_default_int(cfg,"rounds",1);};
+    info.get_defaults=[](obs_data_t *cfg){obs_data_set_default_int(cfg,"rounds",1);obs_data_set_default_int(cfg,"fade_ms",300);};
     info.get_width=[](void *d){return uint32_t(read_value(((Player*)d)->width));};
     info.get_height=[](void *d){return uint32_t(read_value(((Player*)d)->height));};
     info.video_tick=tick;
@@ -449,6 +632,17 @@ void registerScenePlayout()
     info.media_next=[](void *d){step((Player*)d,1);};
     info.media_previous=[](void *d){step((Player*)d,-1);};
     info.media_get_state=state;
+    info.media_set_time=[](void *data,int64_t time){
+        auto p=static_cast<Player*>(data);
+        QMutexLocker guard(&p->lock);
+        const auto current=state(p);
+        const auto duration=read_value(p->duration);
+        if(!p->child||duration<=0||(current!=OBS_MEDIA_STATE_PLAYING&&current!=OBS_MEDIA_STATE_PAUSED))return;
+        const auto position=qBound<int64_t>(0,time,duration-1);
+        write_value(p->resync,true);
+        obs_source_media_set_time(p->child,position);
+        write_value(p->time,position);
+    };
     info.media_get_time=[](void *d){return read_value(((Player*)d)->time);};
     info.media_get_duration=[](void *d){return read_value(((Player*)d)->duration);};
     obs_register_source(&info);
