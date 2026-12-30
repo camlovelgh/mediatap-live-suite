@@ -170,6 +170,7 @@ private:
 	int m_currentPlaylistLoopIndex = 1;
 	bool m_smartLoupeActive = false;
 	bool m_shuttingDown = false;
+	bool m_sceneSourceSelected = false;
 };
 
 } // namespace mediatap

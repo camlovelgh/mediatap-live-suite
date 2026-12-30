@@ -5,6 +5,7 @@
 #include <QPointer>
 
 #include "dock-widget.hpp"
+#include "modules/scene-playout.hpp"
 #include "plugin-support.hpp"
 
 OBS_DECLARE_MODULE()
@@ -30,12 +31,14 @@ bool obs_module_load(void)
 	}
 
 	g_dock_widget = dock_widget;
+	mediatap::registerScenePlayout();
 	mt_info("Plugin loaded successfully");
 	return true;
 }
 
 void obs_module_unload(void)
 {
+	mediatap::stopScenePlayout();
 	if (g_dock_widget) {
 		g_dock_widget->shutdown();
 		g_dock_widget.clear();

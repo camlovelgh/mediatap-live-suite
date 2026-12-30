@@ -1,4 +1,6 @@
 #include "dock-widget.hpp"
+#include "modules/scene-playout.hpp"
+#include <memory>
 #include "plugin-support.hpp"
 
 #include <QAbstractItemView>
@@ -656,6 +658,108 @@ void LiveSuiteDockWidget::setupUi()
 	audioStrip->addWidget(m_mediaVolumeLabel);
 	mainLayout->addLayout(audioStrip);
 
+	auto *sourcePanel = new QGroupBox(QStringLiteral("장면 소스 제어"), contentWidget);
+	auto *sourceLayout = new QVBoxLayout(sourcePanel);
+	auto *targets = new QComboBox(sourcePanel);
+	targets->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	sourceLayout->addWidget(targets);
+	auto *device = new QLabel(sourcePanel);
+	device->setWordWrap(true);
+	sourceLayout->addWidget(device);
+	auto *status = new QLabel(sourcePanel);
+	sourceLayout->addWidget(status);
+	auto *buttons = new QHBoxLayout();
+	auto *apply = new QPushButton(QStringLiteral("편성 적용"),sourcePanel);
+	auto *play = new QPushButton(QStringLiteral("재생"),sourcePanel);
+	auto *stop = new QPushButton(QStringLiteral("정지"),sourcePanel);
+	for(auto *button:{apply,play,stop})buttons->addWidget(button);
+	sourceLayout->addLayout(buttons);
+	mainLayout->addWidget(sourcePanel);
+	auto selectedSource=[targets]{
+		return std::unique_ptr<obs_source_t,decltype(&obs_source_release)>(
+			obs_get_source_by_uuid(targets->currentData().toString().toUtf8().constData()),obs_source_release);
+	};
+	connect(apply,&QPushButton::clicked,this,[this,selectedSource]{
+		auto source=selectedSource();
+		if(!source||m_rows.empty()||m_aiClipMixer->isActive())return;
+		const auto state=obs_source_media_get_state(source.get());
+		if(state==OBS_MEDIA_STATE_PLAYING||state==OBS_MEDIA_STATE_PAUSED)return;
+		QStringList paths;
+		Repeats repeats;
+		repeats.rounds=m_totalLoopCombo->currentData().toInt();
+		for(const auto &row:m_rows){
+			paths<<row.data.filePath;
+			repeats.items<<row.data.repeatCount;
+		}
+		auto cfg=obs_data_create();
+		storeList(cfg,paths,repeats);
+		obs_source_update(source.get(),cfg);
+		obs_data_release(cfg);
+		applyPlayoutRoute(source.get(),m_mediaAudioModeCombo->currentData().toString());
+	});
+	connect(play,&QPushButton::clicked,this,[this,selectedSource]{
+		auto source=selectedSource();
+		if(source&&!m_aiClipMixer->isActive())obs_source_media_play_pause(source.get(),false);
+	});
+	connect(stop,&QPushButton::clicked,this,[selectedSource]{if(auto source=selectedSource())obs_source_media_stop(source.get());});
+	connect(m_mediaAudioModeCombo,&QComboBox::activated,this,[this,selectedSource](int){
+		if(auto source=selectedSource())applyPlayoutRoute(source.get(),m_mediaAudioModeCombo->currentData().toString());
+	});
+	auto *timer=new QTimer(sourcePanel);
+	connect(timer,&QTimer::timeout,this,[this,targets,device,status,apply,play,stop,selectedSource]{
+		if(!targets->view()->isVisible()){
+			const auto selected=targets->currentData();
+			QSignalBlocker blocker(targets);
+			targets->clear();
+			targets->addItem(QStringLiteral("장면 소스 선택"));
+			obs_enum_sources([](void *data,obs_source_t *source){
+				if(!strcmp(obs_source_get_id(source),"mediatap_playout_source"))
+					static_cast<QComboBox*>(data)->addItem(QString::fromUtf8(obs_source_get_name(source)),
+						QString::fromUtf8(obs_source_get_uuid(source)));
+				return true;
+			},targets);
+			targets->setCurrentIndex(qMax(0,targets->findData(selected)));
+		}
+		const char *monitor=nullptr,*id=nullptr;
+		obs_get_audio_monitoring_device(&monitor,&id);
+		device->setText(QStringLiteral("PA 장치 · %1").arg(monitor?QString::fromUtf8(monitor):QStringLiteral("미설정")));
+		auto source=selectedSource();
+		m_sceneSourceSelected=bool(source);
+		if(source){
+			auto cfg=obs_source_get_settings(source.get());
+			Repeats repeats;
+			const auto paths=playlist(cfg,&repeats);
+			obs_data_release(cfg);
+			QList<qint64> lengths;
+			for(const auto &path:paths){
+				const auto row=std::find_if(m_rows.cbegin(),m_rows.cend(),[&](const RuntimeRow &entry){return entry.data.filePath==path;});
+				lengths<<(row!=m_rows.cend()&&row->data.durationMs>0?row->data.durationMs:unknown);
+			}
+			calldata_t cd{};
+			proc_handler_call(obs_source_get_proc_handler(source.get()),"sj_status",&cd);
+			const Cursor cursor{int(calldata_int(&cd,"index")),calldata_int(&cd,"play"),calldata_int(&cd,"round")};
+			calldata_free(&cd);
+			const auto duration=obs_source_media_get_duration(source.get());
+			if(cursor.index>=0&&cursor.index<lengths.size()&&duration>0)lengths[cursor.index]=duration;
+			const auto times=calculate(lengths,repeats,cursor,obs_source_media_get_time(source.get()));
+			auto display=[](qint64 ms){return ms==unlimited?QStringLiteral("∞"):ms<0?QStringLiteral("미확정"):formatHms(ms);};
+			m_totalDurationLabel->setText(display(times.total));
+			m_totalRemainingLabel->setText(display(obs_source_media_get_state(source.get())==OBS_MEDIA_STATE_ENDED?0:times.left));
+		}
+		const auto state=source?obs_source_media_get_state(source.get()):OBS_MEDIA_STATE_NONE;
+		const bool playing=state==OBS_MEDIA_STATE_PLAYING,paused=state==OBS_MEDIA_STATE_PAUSED;
+		apply->setEnabled(bool(source)&&!playing&&!paused&&!m_rows.empty()&&!m_aiClipMixer->isActive());
+		play->setEnabled(source&&obs_source_active(source.get())&&!playing&&!m_aiClipMixer->isActive());
+		stop->setEnabled(bool(source)&&(playing||paused||state==OBS_MEDIA_STATE_ENDED));
+		for(auto *button:{m_prevButton,m_videoCueButton,m_pauseResumeButton,m_returnNowButton,m_nextButton})
+			if(m_sceneSourceSelected)button->setEnabled(false);
+		if(!m_sceneSourceSelected)updateTransportState();
+		status->setText(playing?QStringLiteral("장면 소스 재생 중"):state==OBS_MEDIA_STATE_ENDED?
+			QStringLiteral("완료 · 마지막 화면 유지"):source?QStringLiteral("장면 소스 대기"):QString());
+		play->setText(state==OBS_MEDIA_STATE_ENDED?QStringLiteral("다시 재생"):QStringLiteral("재생"));
+	});
+	timer->start(350);
+
 	// 5) 7-Column Playlist Table
 	m_playlistTable = new QTableWidget(0, kColCount, contentWidget);
 	m_playlistTable->setHorizontalHeaderLabels({
@@ -784,7 +888,7 @@ void LiveSuiteDockWidget::setupUi()
 	sumLayout->setContentsMargins(10, 6, 10, 6);
 	sumLayout->setSpacing(8);
 
-	auto *totTitle = new QLabel(QStringLiteral("전체 시간"), summaryFrame);
+	auto *totTitle = new QLabel(QStringLiteral("편성 전체 길이"), summaryFrame);
 	totTitle->setStyleSheet(QStringLiteral("color: #9AA5B8; font-size: 11px;"));
 	m_totalDurationLabel = new QLabel(QStringLiteral("00:00:00"), summaryFrame);
 	m_totalDurationLabel->setStyleSheet(QStringLiteral(
@@ -794,20 +898,24 @@ void LiveSuiteDockWidget::setupUi()
 	sep->setFrameShape(QFrame::VLine);
 	sep->setStyleSheet(QStringLiteral("color: #343C4E;"));
 
-	auto *remTitle = new QLabel(QStringLiteral("남은 시간"), summaryFrame);
+	auto *remTitle = new QLabel(QStringLiteral("편성 전체 남음"), summaryFrame);
 	remTitle->setStyleSheet(QStringLiteral("color: #9AA5B8; font-size: 11px;"));
 	m_totalRemainingLabel = new QLabel(QStringLiteral("-00:00:00"), summaryFrame);
 	m_totalRemainingLabel->setStyleSheet(QStringLiteral(
-		"color: #69F0AE; font-family: 'Consolas', monospace; font-size: 14pt; font-weight: bold;"));
+		"color: #69F0AE; font-family: 'Consolas', monospace; font-size: 18pt; font-weight: bold;"));
 
-	sumLayout->addWidget(totTitle);
-	sumLayout->addWidget(m_totalDurationLabel);
+	auto *totalColumn = new QVBoxLayout();
+	totalColumn->addWidget(totTitle);
+	totalColumn->addWidget(m_totalDurationLabel);
+	sumLayout->addLayout(totalColumn);
 	sumLayout->addStretch(1);
 	sumLayout->addWidget(sep);
 	sumLayout->addStretch(1);
-	sumLayout->addWidget(remTitle);
-	sumLayout->addWidget(m_totalRemainingLabel);
-	mainLayout->addWidget(summaryFrame);
+	auto *remainingColumn = new QVBoxLayout();
+	remainingColumn->addWidget(remTitle);
+	remainingColumn->addWidget(m_totalRemainingLabel);
+	sumLayout->addLayout(remainingColumn);
+	mainLayout->insertWidget(2,summaryFrame);
 
 	// 9) Collapsible Gear Settings Drawer (collapsed by default)
 	m_settingsPanel = new QWidget(contentWidget);
@@ -1861,6 +1969,7 @@ void LiveSuiteDockWidget::startPlaybackAtRow(int row)
 
 void LiveSuiteDockWidget::onPlayClicked()
 {
+	if(m_sceneSourceSelected)return;
 	if (!m_aiClipMixer) {
 		return;
 	}
@@ -2167,6 +2276,7 @@ void LiveSuiteDockWidget::resetMonitorUi()
 
 void LiveSuiteDockWidget::onCountdownTick()
 {
+	if(m_sceneSourceSelected)return;
 	if (m_shuttingDown || !m_aiClipMixer) {
 		return;
 	}
