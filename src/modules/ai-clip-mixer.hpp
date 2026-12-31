@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QList>
+#include <memory>
 #include <QObject>
 #include <QString>
 #include <atomic>
@@ -15,7 +16,7 @@ class QTimer;
 
 namespace mediatap {
 
-void registerPlayoutPaSource();
+class PaOutput;
 
 struct PlaylistItemData {
 	QString title;
@@ -48,6 +49,8 @@ struct AiClipConfig {
 	QString bgmSource = QStringLiteral("[없음]");
 	QString mediaAudioMode = QStringLiteral("pa_and_output");
 	double mediaVolumeDb = 0.0;
+	QString paDevice;
+	double paVolumeDb = 0.0;
 	bool fullMute = true;
 	double duckDb = -18.0;
 	int fadeMs = 300;
@@ -231,12 +234,12 @@ private:
 	obs_weak_source_t *m_connectedPublicSceneWeak = nullptr;
 
 	obs_scene_t *m_deckScene[2] = {nullptr, nullptr};
-	obs_source_t *m_paSource = nullptr;
-	bool m_routerPaActive = false;
-	bool routerPaEnabled() const;
-	std::atomic<obs_source_t *> m_paDeck{nullptr};
-	obs_audio_info m_paFormat{};
-	static void forwardPaAudio(void *data, obs_source_t *source, const audio_data *audio, bool muted);
+	std::unique_ptr<PaOutput> m_paOutput;
+	static void forwardPaAudio(void *, obs_source_t *, const audio_data *, bool);
+	void updatePaMix();
+	unsigned m_paRate = 0;
+	bool m_paStereo = false;
+
 	obs_source_t *m_deckSource[2] = {nullptr, nullptr};
 	obs_sceneitem_t *m_deckItem[2] = {nullptr, nullptr};
 	double m_deckGainDb[2] = {0.0, 0.0};
@@ -250,6 +253,8 @@ private:
 	bool m_isPaused = false;
 	bool m_standbyHoldPending = false;
 	bool m_standbyPauseRequested = false;
+	bool m_standbySeekRequested = false;
+	bool m_playWhenReady = false;
 	bool m_activateDelayPending = false;
 	bool m_returnAfterCurrent = false;
 	int64_t m_cuedSeekMs = 0;

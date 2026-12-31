@@ -185,7 +185,8 @@ private:
 	QComboBox *m_bgmSourceCombo = nullptr;
 	QSpinBox *m_activateDelaySpin = nullptr;
 	QCheckBox *m_fullMuteCheckBox = nullptr;
-	QLabel *m_paDeviceLabel = nullptr;
+	QComboBox *m_paDeviceCombo = nullptr;
+	QSlider *m_paVolumeSlider = nullptr;
 	QPushButton *m_newPlaylistBtn = nullptr;
 	QPushButton *m_delPlaylistBtn = nullptr;
 	QPushButton *m_exportPlaylistsBtn = nullptr;
