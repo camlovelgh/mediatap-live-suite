@@ -685,7 +685,7 @@ void LiveSuiteDockWidget::registerHotkeys()
 
 	m_hkEmergency = obs_hotkey_register_frontend(
 		"mediatap_emergency_recover",
-		"[MediaTap] 긴급 복구 / 마이크 즉시 원복",
+		"[MediaTap] 긴급 복귀",
 		[](void *userData, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
 			if (!pressed || !userData) return;
 			QPointer<LiveSuiteDockWidget> safe(static_cast<LiveSuiteDockWidget *>(userData));
@@ -937,10 +937,10 @@ void LiveSuiteDockWidget::setupUi()
 	m_playlistCombo = new QComboBox(contentWidget);
 	m_playlistCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
-	m_quickEmergencyButton = new QPushButton(QStringLiteral("마이크 원복"), contentWidget);
+	m_quickEmergencyButton = new QPushButton(QStringLiteral("긴급 복귀"), contentWidget);
 	m_quickEmergencyButton->setStyleSheet(QString::fromUtf8(kQuickEmergencyBtnStyle));
 	m_quickEmergencyButton->setToolTip(
-		QStringLiteral("비상 시 즉시 마이크 음소거를 해제하고 복귀 씬으로 강제 복귀합니다"));
+		QStringLiteral("현재 송출을 즉시 중단하고 복귀 씬으로 전환합니다. 설정된 오디오도 복원합니다."));
 
 	m_settingsToggleButton = new QPushButton(QStringLiteral("설정"), contentWidget);
 	m_settingsToggleButton->setCheckable(true);
@@ -2995,12 +2995,20 @@ void LiveSuiteDockWidget::startPlaybackAtRow(int row)
 
 void LiveSuiteDockWidget::autoCuePlayoutScene()
 {
-	if(!m_aiClipMixer||m_aiClipMixer->playState()!=AiClipMixer::PlayState::IDLE)return;
-	const bool program=m_aiClipMixer->isPublicPlayoutSceneOnProgram();
-	const bool preview=obs_frontend_preview_program_mode_active()&&m_aiClipMixer->isPublicPlayoutSceneInPreview();
-	if(!program&&!preview)return;
-	for(int row=0;row<m_rows.size();++row){
-		if(isRowPlayable(row)){cuePreviewAtRow(row);break;}
+	if (!m_aiClipMixer || m_aiClipMixer->playState() != AiClipMixer::PlayState::IDLE)
+		return;
+	const bool program = m_aiClipMixer->isPublicPlayoutSceneOnProgram();
+	if (program && m_aiClipMixer->waitingForReturnScene())
+		return;
+	const bool preview = obs_frontend_preview_program_mode_active() &&
+			     m_aiClipMixer->isPublicPlayoutSceneInPreview();
+	if (!program && !preview)
+		return;
+	for (int row = 0; row < m_rows.size(); ++row) {
+		if (isRowPlayable(row)) {
+			cuePreviewAtRow(row);
+			break;
+		}
 	}
 }
 

@@ -144,6 +144,7 @@ void AiClipMixer::onSceneCollectionReset()
 		return;
 	}
 
+	m_waitingForReturnScene = false;
 	play_session_id_.fetch_add(1);
 	cancelActivateDelayTimer(false);
 	if (m_playoutTimer && m_playoutTimer->isActive()) {
@@ -276,7 +277,7 @@ bool AiClipMixer::seekActiveDeck(int64_t targetMs)
 	m_rewoundPlayback = false;
 	obs_source_media_set_time(deck, clampedMs);
 
-	if (m_playState == PlayState::STANDBY || m_playState == PlayState::PREVIEW_STANDBY) {
+	if (m_isPaused || m_playState == PlayState::STANDBY || m_playState == PlayState::PREVIEW_STANDBY) {
 		m_cuedSeekMs = clampedMs;
 	} else if (m_playState == PlayState::STARTING || m_playState == PlayState::CROSSFADING) {
 		markSwitchTimestamp();
@@ -391,8 +392,11 @@ void AiClipMixer::updatePaMix()
 	     m_playState != PlayState::CROSSFADING)) {
 		m_paOutput->setMix(0.f, 0.f);
 		m_broadcastAudio->setLevels(0.f, 0.f);
+		m_broadcastTimer->stop();
 		return;
 	}
+	if (!m_broadcastTimer->isActive())
+		m_broadcastTimer->start();
 	const float progress = m_abMixer
 		? std::clamp(obs_transition_get_time(m_abMixer), 0.f, 1.f) : 1.f;
 	const float a = m_activeIsB ? 1.f - progress : progress;
@@ -509,7 +513,7 @@ void AiClipMixer::setPaused(bool paused)
 		m_pendingClipEnd = false;
 		m_pendingClipEndSession = 0;
 		markSwitchTimestamp();
-		m_rewoundPlayback = true;
+		m_rewoundPlayback = m_cuedSeekMs == 0;
 		connectMediaEnded(deck);
 		obs_source_set_muted(deck, false);
 		applyMediaVolume();
@@ -521,6 +525,7 @@ void AiClipMixer::setPaused(bool paused)
 		mt_info("[Playout] Resumed from frame 0 on Deck %c",
 			m_activeIsB ? 'B' : 'A');
 	}
+	updatePaMix();
 	emit pauseStateChanged(m_isPaused);
 }
 
@@ -781,7 +786,6 @@ bool AiClipMixer::ensureInternalDecks()
 		m_paOutput = std::make_unique<PaOutput>();
 		for (auto *deck : m_deckSource)
 			obs_source_add_audio_capture_callback(deck, forwardPaAudio, this);
-		m_broadcastTimer->start();
 	}
 	connectPublicSceneSignals(obs_scene_get_source(m_publicPlayoutScene));
 	syncDeckCanvasBounds();
@@ -1297,6 +1301,8 @@ void AiClipMixer::handlePublicSceneDeactivated()
 
 void AiClipMixer::onExternalSceneChanged()
 {
+	if (m_waitingForReturnScene && !isPublicPlayoutSceneOnProgram())
+		m_waitingForReturnScene = false;
 	if (m_shuttingDown ||
 	    m_playState == PlayState::IDLE ||
 	    m_playState == PlayState::RETURNING) {
@@ -2489,6 +2495,7 @@ void AiClipMixer::beginReturnToLive(bool forceUnmuteIfIdle, bool forceReturnScen
 		m_config.returnTransitionMs);
 
 	const bool alreadyOnReturnScene = isCurrentSceneReturnScene();
+	m_waitingForReturnScene = isPublicPlayoutSceneOnProgram();
 
 	applyTemporaryTransition(m_config.returnTransition, m_config.returnTransitionMs);
 	const bool switched = switchToScene(m_activeReturnTargetScene);

@@ -105,6 +105,7 @@ public:
 
 	bool isPublicPlayoutSceneInPreview() const;
 	bool isPublicPlayoutSceneOnProgram() const;
+	bool waitingForReturnScene() const { return m_waitingForReturnScene; }
 	bool restorePreviewScene();
 	bool seekActiveDeck(int64_t targetMs);
 	bool getActiveDeckProgress(int64_t &outCurrentMs, int64_t &outDurationMs) const;
@@ -259,6 +260,7 @@ private:
 	bool m_standbySeekRequested = false;
 	bool m_playWhenReady = false;
 	bool m_rewoundPlayback = false;
+	bool m_waitingForReturnScene = false;
 	bool m_activateDelayPending = false;
 	bool m_returnAfterCurrent = false;
 	int64_t m_cuedSeekMs = 0;
