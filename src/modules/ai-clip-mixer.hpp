@@ -15,6 +15,8 @@ class QTimer;
 
 namespace mediatap {
 
+void registerPlayoutPaSource();
+
 struct PlaylistItemData {
 	QString title;
 	QString filePath;
@@ -98,6 +100,7 @@ public:
 	bool isReturnAfterCurrent() const { return m_returnAfterCurrent; }
 
 	bool isPublicPlayoutSceneInPreview() const;
+	bool isPublicPlayoutSceneOnProgram() const;
 	bool restorePreviewScene();
 	bool seekActiveDeck(int64_t targetMs);
 	bool getActiveDeckProgress(int64_t &outCurrentMs, int64_t &outDurationMs) const;
@@ -196,7 +199,6 @@ private:
 
 	void connectPublicSceneSignals(obs_source_t *publicSceneSource);
 	void disconnectPublicSceneSignals();
-	bool isPublicPlayoutSceneOnProgram() const;
 	bool startPlaybackFromCuedDeckA();
 
 	void applyTemporaryTransition(const QString &transitionName, int overrideDurationMs);
@@ -229,6 +231,12 @@ private:
 	obs_weak_source_t *m_connectedPublicSceneWeak = nullptr;
 
 	obs_scene_t *m_deckScene[2] = {nullptr, nullptr};
+	obs_source_t *m_paSource = nullptr;
+	bool m_routerPaActive = false;
+	bool routerPaEnabled() const;
+	std::atomic<obs_source_t *> m_paDeck{nullptr};
+	obs_audio_info m_paFormat{};
+	static void forwardPaAudio(void *data, obs_source_t *source, const audio_data *audio, bool muted);
 	obs_source_t *m_deckSource[2] = {nullptr, nullptr};
 	obs_sceneitem_t *m_deckItem[2] = {nullptr, nullptr};
 	double m_deckGainDb[2] = {0.0, 0.0};
@@ -241,6 +249,7 @@ private:
 	bool m_activeIsB = false;
 	bool m_isPaused = false;
 	bool m_standbyHoldPending = false;
+	bool m_standbyPauseRequested = false;
 	bool m_activateDelayPending = false;
 	bool m_returnAfterCurrent = false;
 	int64_t m_cuedSeekMs = 0;

@@ -1,4 +1,5 @@
 #include "ai-clip-mixer.hpp"
+#include <cstring>
 #include "plugin-support.hpp"
 
 #include <obs-audio-controls.h>
@@ -358,8 +359,48 @@ void AiClipMixer::onVolmeterUpdated(
 	}
 }
 
+void registerPlayoutPaSource()
+{
+	static obs_source_info info{};
+	info.id="mediatap_playout_pa";
+	info.type=OBS_SOURCE_TYPE_INPUT;
+	info.output_flags=OBS_SOURCE_AUDIO;
+	info.get_name=[](void*){return "MediaTap Playout PA";};
+	info.create=[](obs_data_t*,obs_source_t *source)->void*{return source;};
+	info.destroy=[](void*){};
+	obs_register_source(&info);
+}
+
+void AiClipMixer::forwardPaAudio(void *data,obs_source_t *source,const audio_data *audio,bool muted)
+{
+	auto self=static_cast<AiClipMixer*>(data);
+	if(muted||self->m_paDeck.load()!=source||!self->m_paSource||
+	   !obs_source_active(self->m_paSource)||!self->m_paFormat.samples_per_sec)return;
+	obs_source_audio output{};
+	for(size_t i=0;i<MAX_AV_PLANES;++i)output.data[i]=audio->data[i];
+	output.frames=audio->frames;
+	output.timestamp=audio->timestamp;
+	output.speakers=self->m_paFormat.speakers;
+	output.samples_per_sec=self->m_paFormat.samples_per_sec;
+	output.format=AUDIO_FORMAT_FLOAT_PLANAR;
+	obs_source_output_audio(self->m_paSource,&output);
+}
+
+bool AiClipMixer::routerPaEnabled() const
+{
+	bool enabled=false;
+	if(m_paSource)obs_source_enum_filters(m_paSource,[](obs_source_t*,obs_source_t *filter,void *context){
+		if(!obs_source_enabled(filter)||strcmp(obs_source_get_id(filter),"sj_audio_router_send"))return;
+		auto settings=obs_source_get_settings(filter);
+		*static_cast<bool*>(context)=obs_data_get_bool(settings,"pa_on");
+		obs_data_release(settings);
+	},&enabled);
+	return enabled;
+}
+
 void AiClipMixer::applyMediaAudioRouting()
 {
+	m_routerPaActive=routerPaEnabled();
 	const QString mode = m_config.mediaAudioMode.trimmed();
 	bool enablePa = true;
 	uint32_t mixers = 0x3Fu; // Tracks 1..6
@@ -380,7 +421,7 @@ void AiClipMixer::applyMediaAudioRouting()
 		if (!m_deckSource[i]) {
 			continue;
 		}
-		obs_source_set_monitoring_enabled(m_deckSource[i], enablePa);
+		obs_source_set_monitoring_enabled(m_deckSource[i], enablePa && !m_routerPaActive);
 		obs_source_set_audio_mixers(m_deckSource[i], mixers);
 	}
 	applyMediaVolume();
@@ -442,6 +483,7 @@ void AiClipMixer::setPaused(bool paused)
 	}
 
 	if (paused) {
+		m_paDeck.store(nullptr);
 		obs_source_media_play_pause(deck, true);
 		obs_source_media_set_time(deck, 0);
 		m_cuedSeekMs = 0;
@@ -694,6 +736,23 @@ bool AiClipMixer::ensureInternalDecks()
 	obs_sceneitem_set_order(m_abMixerItem, OBS_ORDER_MOVE_BOTTOM);
 	obs_sceneitem_set_locked(m_abMixerItem, true);
 
+	const char *paName="[MediaTap] 비디오 엔진 · PA";
+	if(auto item=obs_scene_find_source(m_publicPlayoutScene,paName)){
+		auto source=obs_sceneitem_get_source(item);
+		if(!strcmp(obs_source_get_id(source),"mediatap_playout_pa"))m_paSource=obs_source_get_ref(source);
+	}else{
+		m_paSource=obs_source_create("mediatap_playout_pa",paName,nullptr,nullptr);
+		if(m_paSource){
+			auto paItem=obs_scene_add(m_publicPlayoutScene,m_paSource);
+			if(paItem)obs_sceneitem_set_locked(paItem,true);
+		}
+	}
+	if(m_paSource){
+		obs_source_set_audio_mixers(m_paSource,0);
+		obs_get_audio_info(&m_paFormat);
+		for(auto *deck:m_deckSource)
+			obs_source_add_audio_capture_callback(deck,forwardPaAudio,this);
+	}
 	connectPublicSceneSignals(obs_scene_get_source(m_publicPlayoutScene));
 	syncDeckCanvasBounds();
 	applyMediaAudioRouting();
@@ -743,6 +802,12 @@ void AiClipMixer::syncDeckCanvasBounds()
 
 void AiClipMixer::releaseInternalDecks()
 {
+	m_paDeck.store(nullptr);
+	if(m_paSource){
+		for(auto *deck:m_deckSource)if(deck)obs_source_remove_audio_capture_callback(deck,forwardPaAudio,this);
+		obs_source_release(m_paSource);
+		m_paSource=nullptr;
+	}
 	disconnectPublicSceneSignals();
 	disconnectMediaEnded();
 	destroyVolmeter();
@@ -1558,6 +1623,7 @@ bool AiClipMixer::CuePreview(const std::string &file_path, double gainDb)
 	m_pendingClipEnd = false;
 	m_pendingClipEndSession = 0;
 	m_standbyHoldPending = true;
+	m_standbyPauseRequested = false;
 	m_cuedSeekMs = 0;
 	m_isPaused = true;
 
@@ -1633,20 +1699,6 @@ bool AiClipMixer::CueStandby(const std::string &file_path, double gainDb)
 		return false;
 	}
 
-	if (m_config.returnScene.isEmpty()) {
-		mt_warn("CueStandby aborted: return_scene is not configured");
-		return false;
-	}
-
-	obs_source_t *returnSceneCheck =
-		obs_get_source_by_name(m_config.returnScene.toUtf8().constData());
-	if (!returnSceneCheck) {
-		mt_warn("CueStandby aborted: return_scene '%s' not found in OBS",
-			m_config.returnScene.toUtf8().constData());
-		return false;
-	}
-	obs_source_release(returnSceneCheck);
-
 	if (!ensureInternalDecks()) {
 		return false;
 	}
@@ -1679,6 +1731,7 @@ bool AiClipMixer::CueStandby(const std::string &file_path, double gainDb)
 	m_pendingClipEnd = false;
 	m_pendingClipEndSession = 0;
 	m_standbyHoldPending = true;
+	m_standbyPauseRequested = false;
 	m_cuedSeekMs = 0;
 	m_isPaused = true;
 
@@ -1710,6 +1763,7 @@ bool AiClipMixer::startPlaybackFromCuedDeckA()
 	}
 
 	cancelActivateDelayTimer(false);
+	const bool ready = !m_standbyHoldPending;
 	const int64_t resumeTimeMs = std::max<int64_t>(0, m_cuedSeekMs);
 	m_cuedSeekMs = 0;
 
@@ -1736,7 +1790,7 @@ bool AiClipMixer::startPlaybackFromCuedDeckA()
 	connectMediaEnded(deckA);
 
 	const enum obs_media_state curState = obs_source_media_get_state(deckA);
-	if (curState == OBS_MEDIA_STATE_PAUSED || curState == OBS_MEDIA_STATE_PLAYING) {
+	if (ready && (curState == OBS_MEDIA_STATE_PAUSED || curState == OBS_MEDIA_STATE_PLAYING)) {
 		obs_source_media_set_time(deckA, resumeTimeMs);
 		obs_source_media_play_pause(deckA, false);
 	} else {
@@ -1760,6 +1814,8 @@ bool AiClipMixer::PlayFromStandby()
 			return false;
 		}
 		obs_source_t *pubSrc = obs_scene_get_source(m_publicPlayoutScene);
+		if (isPublicPlayoutSceneOnProgram())
+			return startPlaybackFromCuedDeckA();
 		if (obs_frontend_preview_program_mode_active()) {
 			obs_source_t *curPvw = obs_frontend_get_current_preview_scene();
 			const bool pvwMatches = (curPvw == pubSrc);
@@ -1950,6 +2006,10 @@ bool AiClipMixer::JumpToClip(const QueuedClipInfo &clip)
 
 void AiClipMixer::onPlayoutTimerTick()
 {
+	const bool onAir=!m_isPaused && (m_playState==PlayState::STARTING||
+		m_playState==PlayState::PLAYING||m_playState==PlayState::CROSSFADING);
+	m_paDeck.store(onAir?activeDeckSource():nullptr);
+	if(routerPaEnabled()!=m_routerPaActive)applyMediaAudioRouting();
 	if (m_shuttingDown || m_playState == PlayState::IDLE || m_playState == PlayState::RETURNING) {
 		if (m_playoutTimer->isActive()) {
 			m_playoutTimer->stop();
@@ -1969,25 +2029,22 @@ void AiClipMixer::onPlayoutTimerTick()
 		}
 		const enum obs_media_state st = obs_source_media_get_state(deckA);
 		const int64_t dur = obs_source_media_get_duration(deckA);
-		if (st != OBS_MEDIA_STATE_PLAYING && obs_source_showing(deckA) &&
-		    msSinceLastSwitch() < 600) {
-			obs_source_media_restart(deckA);
+		if(!m_standbyPauseRequested && st==OBS_MEDIA_STATE_PLAYING && dur>0){
+			m_standbyPauseRequested=true;
+			obs_source_media_play_pause(deckA,true);
 			return;
 		}
-		if ((st == OBS_MEDIA_STATE_PLAYING && dur > 0) ||
-		    msSinceLastSwitch() >= 2000) {
-			obs_source_media_play_pause(deckA, true);
-			obs_source_media_set_time(deckA, 0);
-			// Keep muted while in PREVIEW_STANDBY; unmute only when on Program
-			const bool keepMuted = (m_playState == PlayState::PREVIEW_STANDBY);
-			obs_source_set_muted(deckA, keepMuted);
-			applyMediaVolume();
-			m_standbyHoldPending = false;
-			m_isPaused = true;
+		if(m_standbyPauseRequested && st==OBS_MEDIA_STATE_PAUSED){
+			obs_source_media_set_time(deckA,0);
+			m_standbyHoldPending=false;
+			m_isPaused=true;
 			emit pauseStateChanged(true);
-			mt_info("[Playout] %s locked at frame 0 (state=%d, dur=%lldms)",
-				m_playState == PlayState::PREVIEW_STANDBY ? "PREVIEW_STANDBY" : "STANDBY",
-				static_cast<int>(st), static_cast<long long>(dur));
+			return;
+		}
+		if(st==OBS_MEDIA_STATE_ERROR||msSinceLastSwitch()>=5000){
+			obs_source_media_stop(deckA);
+			m_standbyHoldPending=false;
+			mt_warn("[Playout] Unable to prepare a paused first frame");
 		}
 		return;
 	}

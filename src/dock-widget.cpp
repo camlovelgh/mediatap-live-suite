@@ -406,10 +406,10 @@ const char *kPrimaryPreviewDriftStyle =
 	"QPushButton:hover { background-color: #FBC02D; }";
 
 const char *kSectionToggleBtnStyle =
-	"QPushButton { background-color: #181D27; color: #B8C2D4; font-size: 11px; "
-	"font-weight: bold; text-align: left; padding: 5px 8px; "
-	"border: 1px solid #2A3140; border-radius: 4px; }"
-	"QPushButton:hover { background-color: #232A3A; color: #FFFFFF; }";
+	"QPushButton { background-color: #184B49; color: #F2FFFC; font-size: 13px; "
+	"font-weight: bold; text-align: left; padding: 7px 10px; "
+	"border: 1px solid #438D83; border-radius: 4px; }"
+	"QPushButton:hover { background-color: #246760; color: #FFFFFF; }";
 
 const char *kPrimaryPlayReadyStyle =
 	"QPushButton { background-color: #1E73E8; color: #FFFFFF; font-size: 13px; "
@@ -848,12 +848,14 @@ void LiveSuiteDockWidget::onFrontendEvent(enum obs_frontend_event event, void *d
 					safeSelf->m_aiClipMixer->ensurePlayoutSceneReady();
 				}
 				safeSelf->refreshLists();
+				safeSelf->autoCuePlayoutScene();
 			} else if (event == OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED ||
 				   event == OBS_FRONTEND_EVENT_TRANSITION_LIST_CHANGED) {
 				safeSelf->refreshLists();
 			} else if (event == OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED ||
 				   event == OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED ||
 				   event == OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED) {
+				safeSelf->autoCuePlayoutScene();
 				safeSelf->updateTransportState();
 			} else if (event == OBS_FRONTEND_EVENT_TRANSITION_STOPPED &&
 				   safeSelf->m_aiClipMixer) {
@@ -861,6 +863,7 @@ void LiveSuiteDockWidget::onFrontendEvent(enum obs_frontend_event event, void *d
 			} else if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED &&
 				   safeSelf->m_aiClipMixer) {
 				safeSelf->m_aiClipMixer->onExternalSceneChanged();
+				safeSelf->autoCuePlayoutScene();
 			}
 		},
 		Qt::QueuedConnection);
@@ -2952,6 +2955,17 @@ void LiveSuiteDockWidget::startPlaybackAtRow(int row)
 		updateRowVisuals();
 		updateNextClipLabel();
 		updateRuntimeTotals();
+	}
+}
+
+void LiveSuiteDockWidget::autoCuePlayoutScene()
+{
+	if(!m_aiClipMixer||m_aiClipMixer->playState()!=AiClipMixer::PlayState::IDLE)return;
+	const bool program=m_aiClipMixer->isPublicPlayoutSceneOnProgram();
+	const bool preview=obs_frontend_preview_program_mode_active()&&m_aiClipMixer->isPublicPlayoutSceneInPreview();
+	if(!program&&!preview)return;
+	for(int row=0;row<m_rows.size();++row){
+		if(isRowPlayable(row)){cuePreviewAtRow(row);break;}
 	}
 }
 

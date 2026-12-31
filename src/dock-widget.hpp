@@ -91,6 +91,7 @@ private:
 	static QString formatMsShort(int64_t ms);
 
 	void setupUi();
+	void autoCuePlayoutScene();
 	void registerHotkeys();
 	void unregisterHotkeys();
 	void updateMonitoringDeviceLabel();
