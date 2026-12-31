@@ -6,6 +6,7 @@
 
 #include "dock-widget.hpp"
 #include "plugin-support.hpp"
+#include "modules/playout-source.hpp"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
@@ -18,6 +19,7 @@ QPointer<mediatap::LiveSuiteDockWidget> g_dock_widget;
 bool obs_module_load(void)
 {
 	mt_info("Loading plugin (version %s)", PLUGIN_VERSION);
+	mediatap::registerPlayoutSources();
 
 	auto *main_window = static_cast<QMainWindow *>(obs_frontend_get_main_window());
 	auto *dock_widget = new mediatap::LiveSuiteDockWidget(main_window);

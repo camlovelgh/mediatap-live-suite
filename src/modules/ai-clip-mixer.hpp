@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QList>
+#include <memory>
 #include <QObject>
 #include <QString>
 #include <atomic>
@@ -14,6 +15,9 @@
 class QTimer;
 
 namespace mediatap {
+
+class PaOutput;
+class PlayoutAudio;
 
 struct PlaylistItemData {
 	QString title;
@@ -46,6 +50,8 @@ struct AiClipConfig {
 	QString bgmSource = QStringLiteral("[없음]");
 	QString mediaAudioMode = QStringLiteral("pa_and_output");
 	double mediaVolumeDb = 0.0;
+	QString paDevice;
+	double paVolumeDb = 0.0;
 	bool fullMute = true;
 	double duckDb = -18.0;
 	int fadeMs = 300;
@@ -98,6 +104,8 @@ public:
 	bool isReturnAfterCurrent() const { return m_returnAfterCurrent; }
 
 	bool isPublicPlayoutSceneInPreview() const;
+	bool isPublicPlayoutSceneOnProgram() const;
+	bool waitingForReturnScene() const { return m_waitingForReturnScene; }
 	bool restorePreviewScene();
 	bool seekActiveDeck(int64_t targetMs);
 	bool getActiveDeckProgress(int64_t &outCurrentMs, int64_t &outDurationMs) const;
@@ -196,7 +204,6 @@ private:
 
 	void connectPublicSceneSignals(obs_source_t *publicSceneSource);
 	void disconnectPublicSceneSignals();
-	bool isPublicPlayoutSceneOnProgram() const;
 	bool startPlaybackFromCuedDeckA();
 
 	void applyTemporaryTransition(const QString &transitionName, int overrideDurationMs);
@@ -225,10 +232,18 @@ private:
 	// + internal private fade_transition mixer and A/B playout decks
 	obs_scene_t *m_publicPlayoutScene = nullptr;
 	obs_source_t *m_abMixer = nullptr;
+	obs_source_t *m_playoutInput = nullptr;
+	std::unique_ptr<PlayoutAudio> m_broadcastAudio;
 	obs_sceneitem_t *m_abMixerItem = nullptr;
 	obs_weak_source_t *m_connectedPublicSceneWeak = nullptr;
 
 	obs_scene_t *m_deckScene[2] = {nullptr, nullptr};
+	std::unique_ptr<PaOutput> m_paOutput;
+	static void forwardPaAudio(void *, obs_source_t *, const audio_data *, bool);
+	void updatePaMix();
+	unsigned m_paRate = 0;
+	bool m_paStereo = false;
+
 	obs_source_t *m_deckSource[2] = {nullptr, nullptr};
 	obs_sceneitem_t *m_deckItem[2] = {nullptr, nullptr};
 	double m_deckGainDb[2] = {0.0, 0.0};
@@ -241,6 +256,11 @@ private:
 	bool m_activeIsB = false;
 	bool m_isPaused = false;
 	bool m_standbyHoldPending = false;
+	bool m_standbyPauseRequested = false;
+	bool m_standbySeekRequested = false;
+	bool m_playWhenReady = false;
+	bool m_rewoundPlayback = false;
+	bool m_waitingForReturnScene = false;
 	bool m_activateDelayPending = false;
 	bool m_returnAfterCurrent = false;
 	int64_t m_cuedSeekMs = 0;
@@ -266,6 +286,7 @@ private:
 
 	QTimer *m_fadeTimer = nullptr;
 	QTimer *m_playoutTimer = nullptr;
+	QTimer *m_broadcastTimer = nullptr;
 	QTimer *m_returnFallbackTimer = nullptr;
 	QTimer *m_activateDelayTimer = nullptr;
 

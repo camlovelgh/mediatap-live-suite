@@ -406,10 +406,10 @@ const char *kPrimaryPreviewDriftStyle =
 	"QPushButton:hover { background-color: #FBC02D; }";
 
 const char *kSectionToggleBtnStyle =
-	"QPushButton { background-color: #181D27; color: #B8C2D4; font-size: 11px; "
-	"font-weight: bold; text-align: left; padding: 5px 8px; "
-	"border: 1px solid #2A3140; border-radius: 4px; }"
-	"QPushButton:hover { background-color: #232A3A; color: #FFFFFF; }";
+	"QPushButton { background-color: #184B49; color: #F2FFFC; font-size: 13px; "
+	"font-weight: bold; text-align: left; padding: 7px 10px; "
+	"border: 1px solid #438D83; border-radius: 4px; }"
+	"QPushButton:hover { background-color: #246760; color: #FFFFFF; }";
 
 const char *kPrimaryPlayReadyStyle =
 	"QPushButton { background-color: #1E73E8; color: #FFFFFF; font-size: 13px; "
@@ -685,7 +685,7 @@ void LiveSuiteDockWidget::registerHotkeys()
 
 	m_hkEmergency = obs_hotkey_register_frontend(
 		"mediatap_emergency_recover",
-		"[MediaTap] 긴급 복구 / 마이크 즉시 원복",
+		"[MediaTap] 긴급 복귀",
 		[](void *userData, obs_hotkey_id, obs_hotkey_t *, bool pressed) {
 			if (!pressed || !userData) return;
 			QPointer<LiveSuiteDockWidget> safe(static_cast<LiveSuiteDockWidget *>(userData));
@@ -848,12 +848,14 @@ void LiveSuiteDockWidget::onFrontendEvent(enum obs_frontend_event event, void *d
 					safeSelf->m_aiClipMixer->ensurePlayoutSceneReady();
 				}
 				safeSelf->refreshLists();
+				safeSelf->autoCuePlayoutScene();
 			} else if (event == OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED ||
 				   event == OBS_FRONTEND_EVENT_TRANSITION_LIST_CHANGED) {
 				safeSelf->refreshLists();
 			} else if (event == OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED ||
 				   event == OBS_FRONTEND_EVENT_STUDIO_MODE_DISABLED ||
 				   event == OBS_FRONTEND_EVENT_PREVIEW_SCENE_CHANGED) {
+				safeSelf->autoCuePlayoutScene();
 				safeSelf->updateTransportState();
 			} else if (event == OBS_FRONTEND_EVENT_TRANSITION_STOPPED &&
 				   safeSelf->m_aiClipMixer) {
@@ -861,6 +863,7 @@ void LiveSuiteDockWidget::onFrontendEvent(enum obs_frontend_event event, void *d
 			} else if (event == OBS_FRONTEND_EVENT_SCENE_CHANGED &&
 				   safeSelf->m_aiClipMixer) {
 				safeSelf->m_aiClipMixer->onExternalSceneChanged();
+				safeSelf->autoCuePlayoutScene();
 			}
 		},
 		Qt::QueuedConnection);
@@ -934,10 +937,10 @@ void LiveSuiteDockWidget::setupUi()
 	m_playlistCombo = new QComboBox(contentWidget);
 	m_playlistCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
 
-	m_quickEmergencyButton = new QPushButton(QStringLiteral("마이크 원복"), contentWidget);
+	m_quickEmergencyButton = new QPushButton(QStringLiteral("긴급 복귀"), contentWidget);
 	m_quickEmergencyButton->setStyleSheet(QString::fromUtf8(kQuickEmergencyBtnStyle));
 	m_quickEmergencyButton->setToolTip(
-		QStringLiteral("비상 시 즉시 마이크 음소거를 해제하고 복귀 씬으로 강제 복귀합니다"));
+		QStringLiteral("현재 송출을 즉시 중단하고 복귀 씬으로 전환합니다. 설정된 오디오도 복원합니다."));
 
 	m_settingsToggleButton = new QPushButton(QStringLiteral("설정"), contentWidget);
 	m_settingsToggleButton->setCheckable(true);
@@ -1138,8 +1141,9 @@ void LiveSuiteDockWidget::setupUi()
 	m_mediaVolumeSlider->setSingleStep(5);
 	m_mediaVolumeSlider->setPageStep(30);
 	m_mediaVolumeSlider->setValue(0);
+	m_mediaVolumeSlider->setAccessibleName(QStringLiteral("방송 볼륨"));
 	m_mediaVolumeSlider->setToolTip(
-		QStringLiteral("재생 전/재생 중 영상 오디오 출력 레벨 조절 (-60 dB = 음소거)"));
+		QStringLiteral("방송 볼륨 조절 (-60 dB = 음소거)"));
 
 	m_mediaVolumeLabel = new QLabel(QStringLiteral("0.0 dB"), contentWidget);
 	m_mediaVolumeLabel->setFixedWidth(52);
@@ -1148,9 +1152,39 @@ void LiveSuiteDockWidget::setupUi()
 		QStringLiteral("font-family: 'Consolas', monospace; font-size: 11px; color: #C5CDD9;"));
 
 	audioStrip->addWidget(m_mediaAudioModeCombo);
+	audioStrip->addWidget(new QLabel(QStringLiteral("방송 볼륨"), contentWidget));
 	audioStrip->addWidget(m_mediaVolumeSlider, 1);
 	audioStrip->addWidget(m_mediaVolumeLabel);
 	mainLayout->addLayout(audioStrip);
+	auto *paStrip = new QHBoxLayout;
+	m_paDeviceCombo = new QComboBox(contentWidget);
+	m_paDeviceCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+	m_paDeviceCombo->setMinimumContentsLength(12);
+	m_paDeviceCombo->setAccessibleName(QStringLiteral("PA 출력 장치"));
+	m_paVolumeSlider = new QSlider(Qt::Horizontal, contentWidget);
+	m_paVolumeSlider->setRange(-600, 0);
+	m_paVolumeSlider->setValue(0);
+	m_paVolumeSlider->setAccessibleName(QStringLiteral("PA 볼륨"));
+	auto *paLevel = new QLabel(QStringLiteral("0.0 dB"), contentWidget);
+	paLevel->setObjectName(QStringLiteral("paLevel"));
+	connect(m_paVolumeSlider, &QSlider::valueChanged, this, [this, paLevel](int value) {
+		paLevel->setText(value == -600 ? QStringLiteral("음소거")
+				: QStringLiteral("%1 dB").arg(value / 10.0, 0, 'f', 1));
+		syncConfigFromUi(!m_paVolumeSlider->isSliderDown());
+	});
+	connect(m_paVolumeSlider, &QSlider::sliderReleased, this, [this] { syncConfigFromUi(true); });
+	connect(m_paDeviceCombo, QOverload<int>::of(&QComboBox::activated), this, [this](int) {
+		syncConfigFromUi(true);
+	});
+	paStrip->addWidget(new QLabel(QStringLiteral("PA 장치"), contentWidget));
+	paStrip->addWidget(m_paDeviceCombo, 2);
+	paStrip->addWidget(new QLabel(QStringLiteral("볼륨"), contentWidget));
+	paStrip->addWidget(m_paVolumeSlider, 1);
+	paStrip->addWidget(paLevel);
+	mainLayout->addLayout(paStrip);
+	auto *paDeviceTimer = new QTimer(this);
+	connect(paDeviceTimer, &QTimer::timeout, this, &LiveSuiteDockWidget::updateMonitoringDeviceLabel);
+	paDeviceTimer->start(2000);
 
 	// 5) 7-Column Playlist Table (supports mouse drag reordering, right-click menu, and Explorer file drop)
 	auto *plTable = new PlaylistTableWidget(0, kColCount, contentWidget);
@@ -1362,10 +1396,7 @@ void LiveSuiteDockWidget::setupUi()
 	m_fullMuteCheckBox = new QCheckBox(QStringLiteral("재생 중 완전 음소거 (호스트 마이크용)"), coreGroup);
 	coreLayout->addWidget(m_fullMuteCheckBox);
 
-	m_paDeviceLabel = new QLabel(coreGroup);
-	m_paDeviceLabel->setWordWrap(true);
-	m_paDeviceLabel->setStyleSheet(QStringLiteral("color: #B0BAC9; font-size: 11px;"));
-	coreLayout->addWidget(m_paDeviceLabel);
+
 
 	auto *plMgmtRow = new QHBoxLayout();
 	m_newPlaylistBtn = new QPushButton(QStringLiteral("+ 새 플레이리스트"), coreGroup);
@@ -1616,6 +1647,14 @@ void LiveSuiteDockWidget::refreshLists()
 			std::clamp(static_cast<int>(std::lround(cfg.mediaVolumeDb * 10.0)), -600, 0));
 	}
 	updateMediaVolumeLabel(cfg.mediaVolumeDb);
+	updateMonitoringDeviceLabel();
+	if (m_paVolumeSlider) {
+		const QSignalBlocker blocker(m_paVolumeSlider);
+		m_paVolumeSlider->setValue(static_cast<int>(std::lround(cfg.paVolumeDb * 10)));
+		if (auto *label = m_paVolumeSlider->parentWidget()->findChild<QLabel *>(QStringLiteral("paLevel")))
+			label->setText(cfg.paVolumeDb <= -60 ? QStringLiteral("음소거")
+				: QStringLiteral("%1 dB").arg(cfg.paVolumeDb, 0, 'f', 1));
+	}
 
 	if (m_fullMuteCheckBox) {
 		const QSignalBlocker b(m_fullMuteCheckBox);
@@ -1633,24 +1672,23 @@ void LiveSuiteDockWidget::refreshLists()
 
 void LiveSuiteDockWidget::updateMonitoringDeviceLabel()
 {
-	if (!m_paDeviceLabel) {
+	if (!m_paDeviceCombo || !m_aiClipMixer || m_paDeviceCombo->view()->isVisible())
 		return;
+	const QSignalBlocker blocker(m_paDeviceCombo);
+	const QString selected = m_aiClipMixer->config().paDevice;
+	m_paDeviceCombo->clear();
+	m_paDeviceCombo->addItem(QStringLiteral("시스템 기본 장치"), QString());
+	obs_enum_audio_monitoring_devices([](void *data, const char *name, const char *id) {
+		if (id && *id && qstrcmp(id, "default") != 0)
+			static_cast<QComboBox *>(data)->addItem(QString::fromUtf8(name), QString::fromUtf8(id));
+		return true;
+	}, m_paDeviceCombo);
+	int index = m_paDeviceCombo->findData(selected);
+	if (index < 0) {
+		m_paDeviceCombo->addItem(QStringLiteral("선택 장치 연결 끊김"), selected);
+		index = m_paDeviceCombo->count() - 1;
 	}
-	const char *monName = nullptr;
-	const char *monId = nullptr;
-	obs_get_audio_monitoring_device(&monName, &monId);
-	const QString qName = monName ? QString::fromUtf8(monName).trimmed() : QString();
-	const QString qId = monId ? QString::fromUtf8(monId).trimmed() : QString();
-
-	if (qName.isEmpty() || qId.isEmpty() || qId.compare(QStringLiteral("default"), Qt::CaseInsensitive) == 0) {
-		m_paDeviceLabel->setText(
-			QStringLiteral("OBS PA 장치: 기본값 (%1) — 현장 PA 분리 시 OBS [설정 → 오디오 → 고급 → 모니터링 장치]를 지정하세요.")
-				.arg(qName.isEmpty() ? QStringLiteral("기본 장치") : qName));
-		m_paDeviceLabel->setStyleSheet(QStringLiteral("color: #FFB74D; font-size: 11px;"));
-	} else {
-		m_paDeviceLabel->setText(QStringLiteral("OBS PA(모니터링) 장치: %1").arg(qName));
-		m_paDeviceLabel->setStyleSheet(QStringLiteral("color: #81C784; font-size: 11px;"));
-	}
+	m_paDeviceCombo->setCurrentIndex(index);
 }
 
 bool LiveSuiteDockWidget::isRowPlayable(int row) const
@@ -2955,6 +2993,25 @@ void LiveSuiteDockWidget::startPlaybackAtRow(int row)
 	}
 }
 
+void LiveSuiteDockWidget::autoCuePlayoutScene()
+{
+	if (!m_aiClipMixer || m_aiClipMixer->playState() != AiClipMixer::PlayState::IDLE)
+		return;
+	const bool program = m_aiClipMixer->isPublicPlayoutSceneOnProgram();
+	if (program && m_aiClipMixer->waitingForReturnScene())
+		return;
+	const bool preview = obs_frontend_preview_program_mode_active() &&
+			     m_aiClipMixer->isPublicPlayoutSceneInPreview();
+	if (!program && !preview)
+		return;
+	for (int row = 0; row < m_rows.size(); ++row) {
+		if (isRowPlayable(row)) {
+			cuePreviewAtRow(row);
+			break;
+		}
+	}
+}
+
 void LiveSuiteDockWidget::onPlayClicked()
 {
 	if (!m_aiClipMixer) {
@@ -3204,6 +3261,10 @@ void LiveSuiteDockWidget::syncConfigFromUi(bool save)
 	}
 	cfg.fullMute = m_fullMuteCheckBox ? m_fullMuteCheckBox->isChecked() : true;
 
+	if (m_paDeviceCombo && m_paDeviceCombo->currentIndex() >= 0)
+		cfg.paDevice = m_paDeviceCombo->currentData().toString();
+	if (m_paVolumeSlider)
+		cfg.paVolumeDb = m_paVolumeSlider->value() / 10.0;
 	m_aiClipMixer->setConfig(cfg, save);
 }
 
