@@ -17,6 +17,7 @@ class QTimer;
 namespace mediatap {
 
 class PaOutput;
+class PlayoutAudio;
 
 struct PlaylistItemData {
 	QString title;
@@ -230,6 +231,8 @@ private:
 	// + internal private fade_transition mixer and A/B playout decks
 	obs_scene_t *m_publicPlayoutScene = nullptr;
 	obs_source_t *m_abMixer = nullptr;
+	obs_source_t *m_playoutInput = nullptr;
+	std::unique_ptr<PlayoutAudio> m_broadcastAudio;
 	obs_sceneitem_t *m_abMixerItem = nullptr;
 	obs_weak_source_t *m_connectedPublicSceneWeak = nullptr;
 
@@ -255,6 +258,7 @@ private:
 	bool m_standbyPauseRequested = false;
 	bool m_standbySeekRequested = false;
 	bool m_playWhenReady = false;
+	bool m_rewoundPlayback = false;
 	bool m_activateDelayPending = false;
 	bool m_returnAfterCurrent = false;
 	int64_t m_cuedSeekMs = 0;
@@ -280,6 +284,7 @@ private:
 
 	QTimer *m_fadeTimer = nullptr;
 	QTimer *m_playoutTimer = nullptr;
+	QTimer *m_broadcastTimer = nullptr;
 	QTimer *m_returnFallbackTimer = nullptr;
 	QTimer *m_activateDelayTimer = nullptr;
 

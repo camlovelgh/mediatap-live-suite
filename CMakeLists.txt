@@ -23,6 +23,7 @@ add_library(mediatap-live-suite MODULE
     src/modules/ai-clip-mixer.hpp
     src/modules/ai-clip-mixer.cpp
     src/modules/pa-output.hpp
+    src/modules/playout-source.hpp
 )
 
 target_include_directories(mediatap-live-suite
